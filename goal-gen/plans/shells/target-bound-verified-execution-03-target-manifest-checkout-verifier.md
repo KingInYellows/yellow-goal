@@ -12,9 +12,9 @@ Builds the repository-handling, manifest/approval extensions, filtered candidate
 
 ## Produces
 - Target-bound manifest schema, CLI flags (`baseSha`, milestone prompt, `allowedPaths`, `requiredChecks`, `roMounts`, `maxAttempts`), read-only `baseSha` / `roMounts` validation (`BASE_SHA_UNKNOWN`, `RO_MOUNT_INVALID`), and `run approve` `/dev/tty` display
-- Isolated detached `baseSha` checkout materializer (`os.tmpdir()`, never `git worktree add` on `target.repository`) + `SourceCanary` helper
-- Filtered `candidate.patch` extractor (`pinnedGit diff --binary baseSha` over `allowedPaths` only, descriptor-safe guards) + `outOfScopeChanges` evidence (pure Layer-4a semantics)
-- Clean-checkout VS-04 offline verifier inside `bwrap --unshare-net` (excluding kernel `MS_RDONLY` `roMounts` from mutation detection) and target-bound `acceptance reproduce <bundleDir>`
+- Isolated detached `baseSha` checkout materializer (`os.tmpdir()`, never `git worktree add` on `target.repository`) + `SourceCanary` helper (capturing resolved `HEAD` commit OID alongside `.git/HEAD` and `.git/index` digests)
+- Filtered `candidate.patch` extractor (seeding an isolated temporary `GIT_INDEX_FILE` from `baseSha` via `pinnedGit read-tree baseSha`, updating/removing only descriptor-safe (`O_NOFOLLOW`/regular-file/size-checked) validated entries inside `allowedPaths` via `update-index`, and generating `candidate.patch` via `pinnedGit diff --cached --binary --no-ext-diff --no-textconv baseSha` so out-of-scope edits, untouched files, and post-validation symlink swaps cannot leak) + `outOfScopeChanges` evidence (pure Layer-4a semantics)
+- Clean-checkout VS-04 offline verifier inside `bwrap --unshare-net` (excluding kernel `MS_RDONLY` `roMounts` from mutation detection while verifying pre/post `roMounts` provenance digest) and target-bound `acceptance reproduce <bundleDir> --approval <approvalPath>` (validating trusted approval schema/`manifestHash`/`requiredChecksDigest`/fields without rejecting consumed markers or post-run wall-clock expiry, plus `roMounts` provenance digest)
 - Non-force local candidate branch publisher (`refs/heads/goal-gen/candidate/<runId>` off `baseSha`, called only on `verified`)
 - Zero-spend disposable-repo unit and integration tests
 

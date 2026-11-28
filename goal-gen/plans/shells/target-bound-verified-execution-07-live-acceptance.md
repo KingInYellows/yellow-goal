@@ -25,7 +25,7 @@ Final spend-incurring proof of Target-Bound Verified Single-Milestone Execution 
 ## Implementation Steps (High-Level)
 1. **Prepare** — Build pre-run manifest flags and evidence template for a pinned `yellow-goal` `baseSha` (zero spend).
 2. **Operator approve & run** — Human runs `run approve` at a TTY and executes `--protocol v3 --executor agx-claude-code` once within approved caps.
-3. **Inspect & reproduce** — Human verifies `HEAD`/working tree untouched, inspects `git diff <baseSha>..goal-gen/candidate/<runId>`, and runs `acceptance reproduce <bundleDir>` in a fresh process.
+3. **Inspect & reproduce** — Human verifies `HEAD`/working tree untouched, inspects `git diff <baseSha>..goal-gen/candidate/<runId>`, and runs `acceptance reproduce <bundleDir> --approval <approvalPath>` in a fresh process.
 4. **Record** — Open docs PR with recorded evidence and legacy-path retirement follow-up.
 
 ## Open Questions

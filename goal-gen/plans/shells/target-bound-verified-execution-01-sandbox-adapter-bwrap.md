@@ -13,7 +13,7 @@ Target-bound milestones allow the worker to run sandboxed `Bash` commands inside
 ## Produces
 - `backend/src/sandbox/` interface (`SandboxAdapter`, worker/verifier sandbox specs, `preflight()`, execution results)
 - `BwrapSandboxAdapter` (fail-closed `preflight()` with actionable userns/AppArmor/LXC diagnostics, worker mount/namespace profile with `roMounts` + isolated checkout + `--unshare-pid --unshare-ipc --unshare-uts`, verifier `--unshare-net` + stripped env + private `/tmp` (`TMPDIR=/tmp`), process-group `SIGTERM → SIGKILL` escalation)
-- Zero-spend `bwrap` confinement CI test suite (`tests/sandbox/bwrap-sandbox.test.ts`) and `bubblewrap` package setup in `.github/workflows/ci.yml` (`ubuntu-latest`)
+- Zero-spend `bwrap` confinement CI test suite (`tests/sandbox/bwrap-sandbox.test.ts`) and `bubblewrap` package setup in `.github/workflows/ci.yml` and `.github/workflows/release.yml` (`ubuntu-latest`)
 
 ## Consumes
 - `ADR-0022` and `TBX` spec (`R2–R7, R35`) — from Shell 00 (`GOAL-66`)
