@@ -1,0 +1,788 @@
+import { randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { RUN_APPROVAL_ERROR_CODES, RunApprovalError } from '../../backend/src/cli/errors';
+import {
+  assertSandboxAvailable,
+  buildVerifierBwrapArgs,
+  buildVerifierEnv,
+  buildWorkerBwrapArgs,
+  buildWorkerEnv,
+  BwrapSandboxAdapter,
+  isSandboxPreflightProof,
+} from '../../backend/src/sandbox';
+
+const packageRoot = path.resolve(__dirname, '..', '..');
+const sandboxSrcDir = path.join(packageRoot, 'backend', 'src', 'sandbox');
+const BYPASS_TOKEN = ['bypass', 'Permissions'].join('');
+
+const probe = await new BwrapSandboxAdapter().preflight();
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function writeExecutableScript(filePath: string, content: string): void {
+  writeFileSync(filePath, content, 'utf8');
+  chmodSync(filePath, 0o755);
+}
+
+function findHostPidByCmdlineMarker(marker: string): number | undefined {
+  for (const name of readdirSync('/proc')) {
+    if (!/^[0-9]+$/.test(name)) continue;
+    try {
+      const cmdline = readFileSync(`/proc/${name}/cmdline`, 'utf8');
+      if (cmdline.includes(marker)) {
+        return Number(name);
+      }
+    } catch {
+      // process exited or unreadable
+    }
+  }
+  return undefined;
+}
+
+async function waitForFile(filePath: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(filePath)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for file: ${filePath}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+describe('sandbox static isolation & CLI error code (TBX-R2, TBX-R3, TBX-R5)', () => {
+  it('registers SANDBOX_UNAVAILABLE in RUN_APPROVAL_ERROR_CODES', () => {
+    expect(RUN_APPROVAL_ERROR_CODES).toContain('SANDBOX_UNAVAILABLE');
+  });
+
+  it('keeps backend/src/sandbox free of forbidden strings and legacy imports', () => {
+    const files = readdirSync(sandboxSrcDir).filter((file) => file.endsWith('.ts'));
+    expect(files.sort()).toEqual(['bwrap-sandbox-adapter.ts', 'index.ts', 'types.ts']);
+    for (const file of files) {
+      const source = readFileSync(path.join(sandboxSrcDir, file), 'utf8');
+      expect(source, file).not.toContain(BYPASS_TOKEN);
+      expect(source, file).not.toContain('workerCommand');
+      expect(source, file).not.toContain('realRun');
+      expect(source, file).not.toMatch(/run-command/);
+      expect(source, file).not.toMatch(/claude-code-executor/);
+      expect(source, file).not.toMatch(/from ['"][^'"]*runner['"]/);
+      expect(source, file).not.toMatch(/from ['"][^'"]*tests\//);
+    }
+  });
+});
+
+describe('BwrapSandboxAdapter fail-closed preflight & execution (TBX-R3, A2)', () => {
+  it('fails closed with SANDBOX_UNAVAILABLE when bwrap binary is missing and never executes inner command', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-missing-');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(checkout);
+    const marker = path.join(dir, 'inner-ran.txt');
+    const innerCmd = path.join(dir, 'inner.sh');
+    writeExecutableScript(innerCmd, `#!/usr/bin/env sh\ntouch "${marker}"\necho "should never run"\n`);
+
+    const adapter = new BwrapSandboxAdapter({ bwrapBinary: path.join(dir, 'nonexistent-bwrap') });
+    const result = await adapter.preflight();
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('expected preflight failure');
+    expect(result.code).toBe('SANDBOX_UNAVAILABLE');
+    expect(result.diagnostics.bwrapPath).toBeNull();
+    expect(result.diagnostics.hints.join(' ')).toContain('bubblewrap');
+
+    const err = await assertSandboxAvailable(adapter).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RunApprovalError);
+    expect(err).toMatchObject({
+      name: 'RunApprovalError',
+      code: 'SANDBOX_UNAVAILABLE',
+    });
+
+    const workerRes = await adapter.runWorker(
+      { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+      { command: innerCmd, args: [], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(workerRes.killReason).toBe('sandbox-unavailable');
+    expect(workerRes.exitCode).toBeNull();
+    expect(workerRes.diagnostics?.bwrapPath).toBeNull();
+    expect(existsSync(marker)).toBe(false);
+
+    const verifierRes = await adapter.runVerifier(
+      { checkoutPath: checkout, roMounts: [] },
+      { command: innerCmd, args: [], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(verifierRes.killReason).toBe('sandbox-unavailable');
+    expect(verifierRes.exitCode).toBeNull();
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('emits actionable AppArmor and LXC diagnostics when userns probe fails', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-apparmor-');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(checkout);
+    const stubBwrap = path.join(dir, 'fake-bwrap-eperm');
+    writeExecutableScript(
+      stubBwrap,
+      `#!/usr/bin/env sh
+if [ "$1" = "--version" ]; then echo "bubblewrap 0.9.0"; exit 0; fi
+echo "bwrap: setting up uid map: Permission denied" >&2
+exit 1
+`,
+    );
+
+    const apparmorAdapter = new BwrapSandboxAdapter({
+      bwrapBinary: stubBwrap,
+      sysctlReader: (p) => (p.endsWith('apparmor_restrict_unprivileged_userns') ? '1' : null),
+    });
+    const apparmorRes = await apparmorAdapter.preflight();
+    expect(apparmorRes.ok).toBe(false);
+    if (apparmorRes.ok) throw new Error('expected preflight failure');
+    expect(apparmorRes.code).toBe('SANDBOX_UNAVAILABLE');
+    expect(apparmorRes.diagnostics.bwrapPath).toBe(stubBwrap);
+    expect(apparmorRes.diagnostics.apparmorRestrictUnprivilegedUserns).toBe('1');
+    expect(apparmorRes.diagnostics.probeExitCode).toBe(1);
+    expect(apparmorRes.diagnostics.hints.join(' ')).toMatch(/AppArmor|bwrap-userns-restrict/i);
+
+    const stubLxcBwrap = path.join(dir, 'fake-bwrap-lxc');
+    writeExecutableScript(
+      stubLxcBwrap,
+      `#!/usr/bin/env sh
+echo "bwrap: Creating new namespace failed: Operation not permitted" >&2
+exit 1
+`,
+    );
+    const lxcAdapter = new BwrapSandboxAdapter({
+      bwrapBinary: stubLxcBwrap,
+      sysctlReader: (p) => {
+        if (p.endsWith('unprivileged_userns_clone')) return '0';
+        if (p.endsWith('max_user_namespaces')) return '0';
+        return null;
+      },
+    });
+    const lxcRes = await lxcAdapter.preflight();
+    expect(lxcRes.ok).toBe(false);
+    if (lxcRes.ok) throw new Error('expected preflight failure');
+    expect(lxcRes.diagnostics.unprivilegedUsernsClone).toBe('0');
+    expect(lxcRes.diagnostics.maxUserNamespaces).toBe('0');
+    expect(lxcRes.diagnostics.hints.join(' ')).toMatch(/nesting=1/i);
+    expect(lxcRes.diagnostics.hints.join(' ')).toMatch(/unprivileged_userns_clone=1/);
+    expect(lxcRes.diagnostics.hints.join(' ')).toMatch(/max_user_namespaces/);
+
+    const innerMarker = path.join(dir, 'should-not-exist');
+    const workerRes = await apparmorAdapter.runWorker(
+      { checkoutPath: checkout, roMounts: [], authMode: 'api-key' },
+      { command: 'touch', args: [innerMarker], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(workerRes.killReason).toBe('sandbox-unavailable');
+    expect(existsSync(innerMarker)).toBe(false);
+  });
+
+  it('distinguishes sandbox setup/execvp errors from inner exit code 1 via --json-status-fd', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-jsonfd-');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(checkout);
+
+    // A stub bwrap that succeeds on preflight probe (-e process.exit(0)),
+    // then simulates execvp ENOENT (no exit-code JSON line) vs inner exit 1.
+    const stubBwrap = path.join(dir, 'stub-bwrap.mjs');
+    writeExecutableScript(
+      stubBwrap,
+      `#!${process.execPath}
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('bubblewrap 0.9.0'); process.exit(0); }
+const sep = args.indexOf('--');
+const cmd = args[sep + 1];
+const cmdArgs = args.slice(sep + 2);
+if (cmd === ${JSON.stringify(process.execPath)} && cmdArgs[0] === '-e' && cmdArgs[1] === 'process.exit(0)') {
+  fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+  fs.writeSync(3, JSON.stringify({ 'exit-code': 0 }) + '\\n');
+  process.exit(0);
+}
+if (cmd === 'missing-inner-cmd') {
+  fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+  console.error('bwrap: execvp missing-inner-cmd: No such file or directory');
+  process.exit(1);
+}
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': 1 }) + '\\n');
+process.exit(1);
+`,
+    );
+
+    const adapter = new BwrapSandboxAdapter({ bwrapBinary: stubBwrap });
+    const setupErrRes = await adapter.runVerifier(
+      { checkoutPath: checkout, roMounts: [] },
+      { command: 'missing-inner-cmd', args: [], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(setupErrRes.killReason).toBe('sandbox-error');
+    expect(setupErrRes.sandboxErrorMessage).toContain('execvp missing-inner-cmd');
+
+    const innerFailRes = await adapter.runVerifier(
+      { checkoutPath: checkout, roMounts: [] },
+      { command: 'failing-check', args: [], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(innerFailRes.killReason).toBe('none');
+    expect(innerFailRes.exitCode).toBe(1);
+  });
+});
+
+describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TBX-R2, TBX-R4, TBX-R6)', () => {
+  it('mounts --bind checkout BEFORE sorted shallow-to-deep --ro-bind roMounts and sets namespaces', () => {
+    const dir = makeTempDir('goal-gen-bwrap-args-');
+    const checkout = path.join(dir, 'checkout');
+    const targetRepo = path.join(dir, 'target');
+    const deepSource = path.join(targetRepo, 'packages', 'app', 'node_modules');
+    const shallowSource = path.join(targetRepo, 'node_modules');
+    mkdirSync(checkout, { recursive: true });
+    mkdirSync(deepSource, { recursive: true });
+    mkdirSync(shallowSource, { recursive: true });
+
+    const workerArgs = buildWorkerBwrapArgs(
+      {
+        checkoutPath: checkout,
+        authMode: 'subscription',
+        roMounts: [
+          { source: deepSource, target: path.join(checkout, 'packages', 'app', 'node_modules') },
+          { source: shallowSource, target: path.join(checkout, 'node_modules') },
+        ],
+      },
+      { command: process.execPath, args: ['-v'], cwd: checkout, timeoutMs: 2_000 },
+    );
+
+    const bindIdx = workerArgs.indexOf('--bind');
+    const shallowIdx = workerArgs.indexOf(shallowSource);
+    const deepIdx = workerArgs.indexOf(deepSource);
+    expect(bindIdx).toBeGreaterThanOrEqual(0);
+    expect(shallowIdx).toBeGreaterThan(bindIdx);
+    expect(deepIdx).toBeGreaterThan(shallowIdx);
+    expect(workerArgs).toContain('--tmpfs');
+    expect(workerArgs).toContain('/tmp');
+    expect(workerArgs).toContain('/home/sandbox');
+    expect(workerArgs).toContain('--unshare-pid');
+    expect(workerArgs).toContain('--unshare-ipc');
+    expect(workerArgs).toContain('--unshare-uts');
+    expect(workerArgs).toContain('--die-with-parent');
+    expect(workerArgs).toContain('--new-session');
+    expect(workerArgs).not.toContain('--unshare-net');
+
+    const netIsolatedWorkerArgs = buildWorkerBwrapArgs(
+      {
+        checkoutPath: checkout,
+        authMode: 'subscription',
+        roMounts: [],
+        unshareNet: true,
+      },
+      { command: process.execPath, args: ['-v'], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(netIsolatedWorkerArgs).toContain('--unshare-net');
+
+    const verifierArgs = buildVerifierBwrapArgs(
+      {
+        checkoutPath: checkout,
+        roMounts: [{ source: shallowSource, target: 'node_modules' }],
+      },
+      { command: process.execPath, args: ['-v'], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(verifierArgs).toContain('--unshare-net');
+    expect(verifierArgs).not.toContain('/etc/resolv.conf');
+    expect(verifierArgs.indexOf(shallowSource)).toBeGreaterThan(verifierArgs.indexOf('--bind'));
+  });
+
+  it('rejects cwd escapes and symlinked/escaping roMounts before spawn', () => {
+    const dir = makeTempDir('goal-gen-bwrap-escape-');
+    const checkout = path.join(dir, 'checkout');
+    const outside = path.join(dir, 'outside');
+    const targetRepo = path.join(dir, 'target');
+    mkdirSync(checkout);
+    mkdirSync(outside);
+    mkdirSync(path.join(targetRepo, 'deps'), { recursive: true });
+
+    const symlinkCwd = path.join(checkout, 'escape-cwd');
+    symlinkSync(outside, symlinkCwd);
+    expect(() =>
+      buildVerifierBwrapArgs(
+        { checkoutPath: checkout, roMounts: [] },
+        { command: 'true', args: [], cwd: symlinkCwd, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/escapes checkoutPath/);
+
+    expect(() =>
+      buildWorkerBwrapArgs(
+        { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+        { command: 'true', args: [], cwd: outside, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/escapes checkoutPath/);
+
+    const symlinkRoDest = path.join(checkout, 'deps');
+    symlinkSync(outside, symlinkRoDest);
+    expect(() =>
+      buildVerifierBwrapArgs(
+        {
+          checkoutPath: checkout,
+          roMounts: [{ source: path.join(targetRepo, 'deps'), target: 'deps' }],
+        },
+        { command: 'true', args: [], cwd: checkout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/symlink/);
+
+    expect(() =>
+      buildVerifierBwrapArgs(
+        {
+          checkoutPath: checkout,
+          roMounts: [{ source: path.join(targetRepo, 'deps'), target: '.git/hooks' }],
+        },
+        { command: 'true', args: [], cwd: checkout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/\.git/);
+
+    if (process.env.HOME && existsSync(process.env.HOME)) {
+      expect(() =>
+        buildWorkerBwrapArgs(
+          {
+            checkoutPath: checkout,
+            roMounts: [],
+            authMode: 'subscription',
+            credentialBinds: [{ source: process.env.HOME! }],
+          },
+          { command: 'true', args: [], cwd: checkout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/host HOME/);
+
+      expect(() =>
+        buildVerifierBwrapArgs(
+          {
+            checkoutPath: checkout,
+            roMounts: [],
+            extraRoBinds: [{ source: process.env.HOME! }],
+          },
+          { command: 'true', args: [], cwd: checkout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/host HOME/);
+    }
+  });
+
+  it('builds strict allowlist-only verifier env and auth-scoped worker env', () => {
+    const dir = makeTempDir('goal-gen-bwrap-env-');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(checkout);
+
+    const prevEnv = { ...process.env };
+    try {
+      process.env.ANTHROPIC_API_KEY = 'sk-ant-host-secret';
+      process.env.CLAUDE_CODE_OAUTH_TOKEN = 'oauth-host-secret';
+      process.env.OPENAI_API_KEY = 'sk-openai-secret';
+      process.env.AWS_SECRET_ACCESS_KEY = 'aws-secret';
+      process.env.GH_TOKEN = 'ghp_secret';
+      process.env.GITHUB_TOKEN = 'github_pat_secret';
+      process.env.NPM_TOKEN = 'npm_secret';
+      process.env.SSH_AUTH_SOCK = '/tmp/ssh-agent.sock';
+
+      const verifierEnv = buildVerifierEnv({
+        checkoutPath: checkout,
+        roMounts: [],
+        safeEnv: { NODE_ENV: 'test', CI: 'true' },
+      });
+      expect(verifierEnv.HOME).toBe('/tmp');
+      expect(verifierEnv.TMPDIR).toBe('/tmp');
+      expect(verifierEnv.NODE_ENV).toBe('test');
+      expect(verifierEnv.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(verifierEnv.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+      expect(verifierEnv.OPENAI_API_KEY).toBeUndefined();
+      expect(verifierEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(verifierEnv.GH_TOKEN).toBeUndefined();
+      expect(verifierEnv.GITHUB_TOKEN).toBeUndefined();
+      expect(verifierEnv.NPM_TOKEN).toBeUndefined();
+      expect(verifierEnv.SSH_AUTH_SOCK).toBeUndefined();
+
+      expect(() =>
+        buildVerifierEnv({
+          checkoutPath: checkout,
+          roMounts: [],
+          safeEnv: { GH_TOKEN: 'leaked' },
+        }),
+      ).toThrow(/rejected credential/);
+
+      const subWorkerEnv = buildWorkerEnv({
+        checkoutPath: checkout,
+        roMounts: [],
+        authMode: 'subscription',
+        env: { ANTHROPIC_API_KEY: 'should-be-stripped' },
+      });
+      expect(subWorkerEnv.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(subWorkerEnv.GH_TOKEN).toBeUndefined();
+      expect(subWorkerEnv.HOME).toBe('/home/sandbox');
+      expect(subWorkerEnv.TMPDIR).toBe('/tmp');
+      expect(subWorkerEnv.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+
+      const apiWorkerEnv = buildWorkerEnv({
+        checkoutPath: checkout,
+        roMounts: [],
+        authMode: 'api-key',
+      });
+      expect(apiWorkerEnv.ANTHROPIC_API_KEY).toBe('sk-ant-host-secret');
+    } finally {
+      for (const key of Object.keys(process.env)) {
+        if (!(key in prevEnv)) delete process.env[key];
+      }
+      Object.assign(process.env, prevEnv);
+    }
+  });
+});
+
+it('requires real bwrap kernel confinement when CI=true or GOAL_GEN_REQUIRE_BWRAP=1 (TBX-R35, A2)', () => {
+  if (process.env.CI === 'true' || process.env.GOAL_GEN_REQUIRE_BWRAP === '1') {
+    expect(
+      probe.ok,
+      probe.ok ? undefined : `${probe.message}\nHints: ${probe.diagnostics.hints.join('; ')}`,
+    ).toBe(true);
+  }
+});
+
+describe.skipIf(!probe.ok)('real bwrap kernel confinement fixtures (TBX-R3..R7, TBX-R35, A2)', () => {
+  it('preflight() succeeds and mints a valid SandboxPreflightProof', async () => {
+    const adapter = new BwrapSandboxAdapter();
+    const res = await adapter.preflight();
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error(res.message);
+    expect(isSandboxPreflightProof(res.proof)).toBe(true);
+    expect(res.bwrapPath).toBeTruthy();
+
+    const proof = await assertSandboxAvailable(adapter);
+    expect(isSandboxPreflightProof(proof)).toBe(true);
+  });
+
+  it('denies reading host secrets and writing outside checkoutPath while isolating /tmp', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-rw-');
+    const checkout = path.join(dir, 'checkout');
+    const outsideDir = path.join(dir, 'outside');
+    const secretFile = path.join(outsideDir, 'id_rsa');
+    const hostTmpProbe = path.join(tmpdir(), `goal-gen-host-tmp-${randomUUID()}`);
+    mkdirSync(checkout);
+    mkdirSync(outsideDir);
+    writeFileSync(secretFile, 'TOP-SECRET-KEY', 'utf8');
+
+    const adapter = new BwrapSandboxAdapter();
+    const res = await adapter.runWorker(
+      { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+      {
+        command: process.execPath,
+        args: [
+          '-e',
+          `
+const fs = require('node:fs');
+const path = require('node:path');
+let readErr = null;
+try { fs.readFileSync(${JSON.stringify(secretFile)}, 'utf8'); } catch (e) { readErr = e.code; }
+let writeErr = null;
+try { fs.writeFileSync(${JSON.stringify(path.join(outsideDir, 'escape.txt'))}, 'pwn'); } catch (e) { writeErr = e.code; }
+fs.writeFileSync(${JSON.stringify(path.join(checkout, 'allowed.txt'))}, 'ok');
+fs.writeFileSync(${JSON.stringify(hostTmpProbe)}, 'sandbox-only-tmp');
+console.log(JSON.stringify({ readErr, writeErr, tmpExistsInside: fs.existsSync(${JSON.stringify(hostTmpProbe)}), home: process.env.HOME }));
+`,
+        ],
+        cwd: checkout,
+        timeoutMs: 10_000,
+      },
+    );
+
+    expect(res.killReason).toBe('none');
+    expect(res.exitCode).toBe(0);
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      readErr: string | null;
+      writeErr: string | null;
+      tmpExistsInside: boolean;
+      home: string;
+    };
+    expect(parsed.readErr).toBe('ENOENT');
+    expect(parsed.writeErr).toBe('ENOENT');
+    expect(parsed.tmpExistsInside).toBe(true);
+    expect(parsed.home).toBe('/home/sandbox');
+    expect(existsSync(path.join(checkout, 'allowed.txt'))).toBe(true);
+    expect(existsSync(path.join(outsideDir, 'escape.txt'))).toBe(false);
+    expect(existsSync(hostTmpProbe)).toBe(false);
+  });
+
+  it('enforces kernel EROFS on roMounts inside both runWorker and runVerifier', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-erofs-');
+    const targetRepo = path.join(dir, 'target-repo');
+    const depsSource = path.join(targetRepo, 'deps');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(depsSource, { recursive: true });
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(path.join(depsSource, 'package.txt'), 'immutable-dep\n', 'utf8');
+
+    const script = `
+const fs = require('node:fs');
+const targetFile = ${JSON.stringify(path.join(checkout, 'deps', 'package.txt'))};
+const content = fs.readFileSync(targetFile, 'utf8').trim();
+let writeErr = null;
+try { fs.writeFileSync(${JSON.stringify(path.join(checkout, 'deps', 'mutated.txt'))}, 'bad'); } catch (e) { writeErr = e.code; }
+let unlinkErr = null;
+try { fs.unlinkSync(targetFile); } catch (e) { unlinkErr = e.code; }
+console.log(JSON.stringify({ content, writeErr, unlinkErr }));
+`;
+
+    const adapter = new BwrapSandboxAdapter();
+    for (const mode of ['worker', 'verifier'] as const) {
+      const res =
+        mode === 'worker'
+          ? await adapter.runWorker(
+              {
+                checkoutPath: checkout,
+                roMounts: [{ source: depsSource, target: path.join(checkout, 'deps') }],
+                authMode: 'subscription',
+              },
+              { command: process.execPath, args: ['-e', script], cwd: checkout, timeoutMs: 10_000 },
+            )
+          : await adapter.runVerifier(
+              {
+                checkoutPath: checkout,
+                roMounts: [{ source: depsSource, target: 'deps' }],
+              },
+              { command: process.execPath, args: ['-e', script], cwd: checkout, timeoutMs: 10_000 },
+            );
+
+      expect(res.killReason).toBe('none');
+      expect(res.exitCode).toBe(0);
+      const parsed = JSON.parse(res.stdout.trim()) as {
+        content: string;
+        writeErr: string | null;
+        unlinkErr: string | null;
+      };
+      expect(parsed.content).toBe('immutable-dep');
+      expect(parsed.writeErr).toBe('EROFS');
+      expect(parsed.unlinkErr).toBe('EROFS');
+    }
+    expect(readFileSync(path.join(depsSource, 'package.txt'), 'utf8')).toBe('immutable-dep\n');
+    expect(existsSync(path.join(depsSource, 'mutated.txt'))).toBe(false);
+  });
+
+  it('enforces --unshare-net socket denial and stripped credentials inside runVerifier', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-net-');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(checkout);
+
+    const server = net.createServer((socket) => {
+      socket.end('HOST-SERVER-REACHABLE');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('expected TCP port');
+
+    const prevApiKey = process.env.ANTHROPIC_API_KEY;
+    const prevGhToken = process.env.GH_TOKEN;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-must-not-leak';
+    process.env.GH_TOKEN = 'ghp_must_not_leak';
+
+    try {
+      const adapter = new BwrapSandboxAdapter();
+      const res = await adapter.runVerifier(
+        { checkoutPath: checkout, roMounts: [] },
+        {
+          command: process.execPath,
+          args: [
+            '-e',
+            `
+const net = require('node:net');
+const sock = net.connect(${address.port}, '127.0.0.1');
+sock.setTimeout(2000);
+sock.on('connect', () => {
+  console.log(JSON.stringify({ connected: true }));
+  sock.destroy();
+  process.exit(0);
+});
+sock.on('error', (err) => {
+  console.log(JSON.stringify({
+    connected: false,
+    errCode: err.code,
+    anthropic: process.env.ANTHROPIC_API_KEY ?? null,
+    ghToken: process.env.GH_TOKEN ?? null,
+    home: process.env.HOME,
+    tmpdir: process.env.TMPDIR,
+  }));
+  process.exit(0);
+});
+sock.on('timeout', () => {
+  console.log(JSON.stringify({ connected: false, errCode: 'ETIMEDOUT' }));
+  sock.destroy();
+  process.exit(0);
+});
+`,
+          ],
+          cwd: checkout,
+          timeoutMs: 10_000,
+        },
+      );
+
+      expect(res.killReason).toBe('none');
+      expect(res.exitCode).toBe(0);
+      const parsed = JSON.parse(res.stdout.trim()) as {
+        connected: boolean;
+        errCode: string;
+        anthropic: string | null;
+        ghToken: string | null;
+        home: string;
+        tmpdir: string;
+      };
+      expect(parsed.connected).toBe(false);
+      expect(parsed.errCode).toMatch(/ECONNREFUSED|ENETUNREACH|ETIMEDOUT/);
+      expect(parsed.anthropic).toBeNull();
+      expect(parsed.ghToken).toBeNull();
+      expect(parsed.home).toBe('/tmp');
+      expect(parsed.tmpdir).toBe('/tmp');
+    } finally {
+      if (prevApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevApiKey;
+      if (prevGhToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = prevGhToken;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('kills setsid() + SIG_IGN resistant grandchildren on timeout and AbortSignal cancellation (TBX-R7)', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-kill-');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(checkout);
+    const adapter = new BwrapSandboxAdapter({ sigkillGraceMs: 150, groupGoneTimeoutMs: 3_000 });
+
+    const grandchildScript = path.join(checkout, 'grandchild.cjs');
+    writeFileSync(
+      grandchildScript,
+      `
+const fs = require('node:fs');
+process.on('SIGTERM', () => {});
+fs.writeFileSync(process.argv[2], 'ready\\n');
+setInterval(() => {}, 1000);
+`,
+      'utf8',
+    );
+
+    // 1. Timeout path (runWorker)
+    const timeoutMarker = `goal-gen-timeout-grandchild-${randomUUID()}`;
+    const timeoutReadyFile = path.join(checkout, 'timeout-ready.txt');
+    const timeoutParentScript = `
+const { spawn } = require('node:child_process');
+const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(grandchildScript)}, ${JSON.stringify(timeoutReadyFile)}, ${JSON.stringify(timeoutMarker)}], {
+  detached: true,
+  stdio: 'ignore',
+});
+child.unref();
+setInterval(() => {}, 1000);
+`;
+    const timeoutPromise = adapter.runWorker(
+      { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+      { command: process.execPath, args: ['-e', timeoutParentScript], cwd: checkout, timeoutMs: 500, sigkillGraceMs: 150 },
+    );
+
+    await waitForFile(timeoutReadyFile);
+    const timeoutGrandchildPid = findHostPidByCmdlineMarker(timeoutMarker);
+    expect(timeoutGrandchildPid).toBeTypeOf('number');
+
+    const timeoutRes = await timeoutPromise;
+    expect(timeoutRes.killReason).toBe('timeout');
+    expect(timeoutRes.processGroupSurvived).not.toBe(true);
+    expect(() => process.kill(timeoutGrandchildPid!, 0)).toThrow();
+    expect(findHostPidByCmdlineMarker(timeoutMarker)).toBeUndefined();
+
+    // 2. AbortSignal cancellation path (runVerifier)
+    const cancelMarker = `goal-gen-cancel-grandchild-${randomUUID()}`;
+    const cancelReadyFile = path.join(checkout, 'cancel-ready.txt');
+    const cancelParentScript = `
+const { spawn } = require('node:child_process');
+const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(grandchildScript)}, ${JSON.stringify(cancelReadyFile)}, ${JSON.stringify(cancelMarker)}], {
+  detached: true,
+  stdio: 'ignore',
+});
+child.unref();
+setInterval(() => {}, 1000);
+`;
+    const ac = new AbortController();
+    const cancelPromise = adapter.runVerifier(
+      { checkoutPath: checkout, roMounts: [] },
+      {
+        command: process.execPath,
+        args: ['-e', cancelParentScript],
+        cwd: checkout,
+        timeoutMs: 15_000,
+        sigkillGraceMs: 150,
+        signal: ac.signal,
+      },
+    );
+
+    await waitForFile(cancelReadyFile);
+    const cancelGrandchildPid = findHostPidByCmdlineMarker(cancelMarker);
+    expect(cancelGrandchildPid).toBeTypeOf('number');
+
+    ac.abort();
+    const cancelRes = await cancelPromise;
+    expect(cancelRes.killReason).toBe('cancel');
+    expect(cancelRes.processGroupSurvived).not.toBe(true);
+    expect(() => process.kill(cancelGrandchildPid!, 0)).toThrow();
+    expect(findHostPidByCmdlineMarker(cancelMarker)).toBeUndefined();
+  });
+
+  it('stages homeSeedFiles into isolated sandboxHome without touching host HOME', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-homeseed-');
+    const checkout = path.join(dir, 'checkout');
+    const seedSrc = path.join(dir, 'seed-creds.json');
+    mkdirSync(checkout);
+    writeFileSync(seedSrc, '{"seeded":true}', 'utf8');
+
+    const adapter = new BwrapSandboxAdapter();
+    const res = await adapter.runWorker(
+      {
+        checkoutPath: checkout,
+        roMounts: [],
+        authMode: 'subscription',
+        sandboxHome: '/home/sandbox',
+        homeSeedFiles: [{ source: seedSrc, relativeTarget: '.claude/.credentials.json', mode: 0o600 }],
+      },
+      {
+        command: process.execPath,
+        args: [
+          '-e',
+          `
+const fs = require('node:fs');
+const p = '/home/sandbox/.claude/.credentials.json';
+const val = fs.readFileSync(p, 'utf8');
+fs.writeFileSync('/home/sandbox/.claude/session.txt', 'ephemeral');
+console.log(JSON.stringify({ val, sessionExists: fs.existsSync('/home/sandbox/.claude/session.txt') }));
+`,
+        ],
+        cwd: checkout,
+        timeoutMs: 10_000,
+      },
+    );
+
+    expect(res.killReason).toBe('none');
+    expect(res.exitCode).toBe(0);
+    expect(JSON.parse(res.stdout.trim())).toEqual({
+      val: '{"seeded":true}',
+      sessionExists: true,
+    });
+  });
+});
