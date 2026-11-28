@@ -454,6 +454,72 @@ describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TB
     }
   });
 
+  it('resolves native ~/.local/bin/claude symlink to mounted versioned binary in worker trailing command (TBX-R4)', () => {
+    const dir = makeTempDir('goal-gen-bwrap-native-claude-');
+    const fakeHome = path.join(dir, 'fake-home');
+    const checkout = path.join(dir, 'checkout');
+    const localBinDir = path.join(fakeHome, '.local', 'bin');
+    const claudeVersionsDir = path.join(fakeHome, '.local', 'share', 'claude', 'versions');
+    const claudeVerFile = path.join(claudeVersionsDir, '2.1.332');
+    const claudeSymlink = path.join(localBinDir, 'claude');
+
+    mkdirSync(checkout, { recursive: true });
+    mkdirSync(localBinDir, { recursive: true });
+    mkdirSync(claudeVersionsDir, { recursive: true });
+    writeExecutableScript(claudeVerFile, '#!/usr/bin/env sh\nexit 0\n');
+    symlinkSync(claudeVerFile, claudeSymlink);
+
+    const prevHome = process.env.HOME;
+    const prevPath = process.env.PATH;
+    try {
+      process.env.HOME = fakeHome;
+      process.env.PATH = `${localBinDir}${path.delimiter}${prevPath ?? ''}`;
+
+      // 1. Resolved via PATH ('claude')
+      const pathArgs = buildWorkerBwrapArgs(
+        { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+        { command: 'claude', args: ['-p', 'hello'], cwd: checkout, timeoutMs: 1_000 },
+      );
+      expect(pathArgs).toContain(claudeVerFile);
+      expect(pathArgs).not.toContain(localBinDir);
+      expect(pathArgs).not.toContain(claudeVersionsDir);
+      expect(pathArgs).not.toContain(path.join(fakeHome, '.local'));
+      const pathSepIdx = pathArgs.indexOf('--');
+      expect(pathArgs.slice(pathSepIdx + 1)).toEqual([claudeVerFile, '-p', 'hello']);
+      const workerEnv = buildWorkerEnv(
+        { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+        'claude',
+      );
+      expect(workerEnv.PATH).not.toContain(localBinDir);
+      expect(workerEnv.PATH).not.toContain(claudeVersionsDir);
+
+      // 2. Resolved via explicit absolute $HOME/.local/bin/claude
+      const absArgs = buildWorkerBwrapArgs(
+        { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+        { command: claudeSymlink, args: ['--version'], cwd: checkout, timeoutMs: 1_000 },
+      );
+      expect(absArgs).toContain(claudeVerFile);
+      expect(absArgs).not.toContain(localBinDir);
+      const absSepIdx = absArgs.indexOf('--');
+      expect(absArgs.slice(absSepIdx + 1)).toEqual([claudeVerFile, '--version']);
+
+      // 3. Verifier never mounts or rewrites to worker-only Claude versioned leaf
+      const verifierArgs = buildVerifierBwrapArgs(
+        { checkoutPath: checkout, roMounts: [] },
+        { command: 'claude', args: ['--version'], cwd: checkout, timeoutMs: 1_000 },
+      );
+      expect(verifierArgs).not.toContain(claudeVerFile);
+      expect(verifierArgs).not.toContain(localBinDir);
+      const verifierSepIdx = verifierArgs.indexOf('--');
+      expect(verifierArgs.slice(verifierSepIdx + 1)).toEqual(['claude', '--version']);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
+  });
+
   it('rejects extraRoBinds targeting symlinked checkoutPath, invalid nested roMounts, credentialBind escapes, and sandboxHome overlap', () => {
     const dir = makeTempDir('goal-gen-bwrap-hardening-');
     const realCheckout = path.join(dir, 'real-checkout');
@@ -551,18 +617,37 @@ describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TB
     );
     expect(validNestedArgs.indexOf(depsOuter)).toBeLessThan(validNestedArgs.indexOf(depsInner));
 
-    // credentialBinds relative target escaping sandboxHome
-    expect(() =>
-      buildWorkerBwrapArgs(
-        {
-          checkoutPath: realCheckout,
-          roMounts: [],
-          authMode: 'subscription',
-          credentialBinds: [{ source: credFile, target: '../outside_home_escape' }],
-        },
-        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
-      ),
-    ).toThrow(/escapes sandboxHome/);
+    // credentialBinds relative and absolute target escaping sandboxHome
+    for (const badCredTarget of [
+      '../outside_home_escape',
+      path.join(realCheckout, '.git', 'hooks', 'post-checkout'),
+      '/etc/passwd',
+      '/home/other/creds.json',
+    ]) {
+      expect(() =>
+        buildWorkerBwrapArgs(
+          {
+            checkoutPath: realCheckout,
+            roMounts: [],
+            authMode: 'subscription',
+            credentialBinds: [{ source: credFile, target: badCredTarget, readOnly: false }],
+          },
+          { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/escapes sandboxHome/);
+    }
+
+    // credentialBinds absolute target inside sandboxHome is permitted
+    const validAbsCredArgs = buildWorkerBwrapArgs(
+      {
+        checkoutPath: realCheckout,
+        roMounts: [],
+        authMode: 'subscription',
+        credentialBinds: [{ source: credFile, target: '/home/sandbox/.claude/creds.json' }],
+      },
+      { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+    );
+    expect(validAbsCredArgs).toContain('/home/sandbox/.claude/creds.json');
 
     // sandboxHome overlapping checkoutPath (equal, inside, and parent)
     for (const badHome of [realCheckout, path.join(realCheckout, 'subhome'), path.dirname(realCheckout)]) {
@@ -577,6 +662,153 @@ describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TB
           { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
         ),
       ).toThrow(/overlap checkoutPath/);
+    }
+
+    // extraRoBinds targeting reserved system mountpoints
+    for (const reservedTarget of ['/', '/tmp', '/proc', '/dev', '/usr', '/bin', '/lib', '/lib64', '/sbin']) {
+      expect(() =>
+        buildVerifierBwrapArgs(
+          {
+            checkoutPath: realCheckout,
+            roMounts: [],
+            extraRoBinds: [{ source: depsOuter, target: reservedTarget }],
+          },
+          { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/reserved system mountpoint/);
+      expect(() =>
+        buildWorkerBwrapArgs(
+          {
+            checkoutPath: realCheckout,
+            roMounts: [],
+            authMode: 'subscription',
+            extraRoBinds: [{ source: depsOuter, target: reservedTarget }],
+          },
+          { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/reserved system mountpoint/);
+    }
+
+    // extraRoBinds targeting ancestor of checkoutPath (direct or via symlink)
+    const symParentToCheckoutParent = path.join(dir, 'sym-parent');
+    symlinkSync(path.dirname(realCheckout), symParentToCheckoutParent);
+    for (const ancestorTarget of [
+      path.dirname(realCheckout),
+      path.dirname(symCheckout),
+      symParentToCheckoutParent,
+    ]) {
+      expect(() =>
+        buildVerifierBwrapArgs(
+          {
+            checkoutPath: symCheckout,
+            roMounts: [],
+            extraRoBinds: [{ source: depsOuter, target: ancestorTarget }],
+          },
+          { command: 'true', args: [], cwd: symCheckout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/ancestor of checkoutPath/);
+    }
+
+    // extraRoBinds overlapping sandboxHome (inside, equal, and parent of sandboxHome)
+    expect(() =>
+      buildWorkerBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [],
+          authMode: 'subscription',
+          sandboxHome: '/tmp/custom-sandbox-home',
+          extraRoBinds: [{ source: depsOuter, target: '/tmp/custom-sandbox-home/tool' }],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/overlap sandboxHome/);
+    expect(() =>
+      buildWorkerBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [],
+          authMode: 'subscription',
+          sandboxHome: '/tmp/custom-sandbox-home',
+          extraRoBinds: [{ source: depsOuter, target: '/tmp/custom-sandbox-home' }],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/overlap sandboxHome/);
+    expect(() =>
+      buildWorkerBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [],
+          authMode: 'subscription',
+          sandboxHome: '/tmp/custom-sandbox-home/sub',
+          extraRoBinds: [{ source: depsOuter, target: '/tmp/custom-sandbox-home' }],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/overlap sandboxHome/);
+
+    // sandboxHome === '/tmp' rejected when stagedHomeDir or homeSeedFiles is active
+    const stagedDir = makeTempDir('goal-gen-bwrap-tmp-home-stage-');
+    expect(() =>
+      buildWorkerBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [],
+          authMode: 'subscription',
+          sandboxHome: '/tmp',
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+        { stagedHomeDir: stagedDir },
+      ),
+    ).toThrow(/sandboxHome cannot be \/tmp/);
+    expect(() =>
+      buildWorkerBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [],
+          authMode: 'subscription',
+          sandboxHome: '/tmp',
+          homeSeedFiles: [{ source: credFile, relativeTarget: 'cred.json' }],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/sandboxHome cannot be \/tmp/);
+
+    // verifier extraRoBinds blocks $HOME/.claude.json, .npmrc, .netrc, .git-credentials (including symlinks)
+    const fakeHome = path.join(dir, 'fake-home-sensitive');
+    mkdirSync(fakeHome, { recursive: true });
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = fakeHome;
+      for (const sensitiveFile of ['.claude.json', '.npmrc', '.netrc', '.git-credentials']) {
+        const sensitivePath = path.join(fakeHome, sensitiveFile);
+        writeFileSync(sensitivePath, 'secret', 'utf8');
+        expect(() =>
+          buildVerifierBwrapArgs(
+            {
+              checkoutPath: realCheckout,
+              roMounts: [],
+              extraRoBinds: [{ source: sensitivePath }],
+            },
+            { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+          ),
+        ).toThrow(/credential/);
+      }
+      const symlinkOutside = path.join(dir, 'outside-link-claude-json');
+      symlinkSync(path.join(fakeHome, '.claude.json'), symlinkOutside);
+      expect(() =>
+        buildVerifierBwrapArgs(
+          {
+            checkoutPath: realCheckout,
+            roMounts: [],
+            extraRoBinds: [{ source: symlinkOutside }],
+          },
+          { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/credential/);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
     }
   });
 

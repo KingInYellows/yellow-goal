@@ -59,10 +59,12 @@ const FORBIDDEN_VERIFIER_HOST_DIRS = new Set([
   '.aws',
   '.gnupg',
   '.claude',
+  '.claude.json',
   '.kube',
   '.docker',
   '.config',
   '.npm',
+  '.npmrc',
   '.git-credentials',
   '.netrc',
   '.cache',
@@ -70,6 +72,7 @@ const FORBIDDEN_VERIFIER_HOST_DIRS = new Set([
 
 const EXPLICIT_FORBIDDEN_HOME_DIRS = new Set([
   '.claude',
+  '.claude.json',
   '.ssh',
   '.aws',
   '.gnupg',
@@ -77,9 +80,22 @@ const EXPLICIT_FORBIDDEN_HOME_DIRS = new Set([
   '.docker',
   '.config',
   '.npm',
+  '.npmrc',
   '.git-credentials',
   '.netrc',
   '.cache',
+]);
+
+const RESERVED_SANDBOX_MOUNT_TARGETS = new Set([
+  '/',
+  '/tmp',
+  '/proc',
+  '/dev',
+  '/usr',
+  '/bin',
+  '/lib',
+  '/lib64',
+  '/sbin',
 ]);
 
 interface LiveSandboxEntry {
@@ -380,6 +396,36 @@ function resolveToolchainPrefixes(
   return [...new Set(prefixes)];
 }
 
+function isPathMountedInSandbox(
+  candidatePath: string,
+  mountedPaths: Iterable<string>,
+): boolean {
+  for (const mounted of mountedPaths) {
+    if (isSameOrInside(mounted, candidatePath)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveSandboxExecCommand(
+  command: string,
+  mountedPaths: Iterable<string>,
+): string {
+  const rawCommand = resolveExecutableOnPath(command);
+  if (rawCommand === null) {
+    return command;
+  }
+  if (isPathMountedInSandbox(rawCommand, mountedPaths)) {
+    return command;
+  }
+  const canonicalCommand = safeRealpath(rawCommand);
+  if (canonicalCommand !== null && isPathMountedInSandbox(canonicalCommand, mountedPaths)) {
+    return canonicalCommand;
+  }
+  return command;
+}
+
 function appendSystemRootMounts(args: string[], seenTargets: Set<string>): void {
   const pushRoBind = (source: string, target: string): void => {
     if (seenTargets.has(target)) return;
@@ -592,6 +638,7 @@ function appendExtraRoBinds(
   checkoutPath: string,
   canonicalCheckout: string,
   rejectSensitiveHome: boolean,
+  sandboxHome?: string,
 ): void {
   if (!extraRoBinds) return;
   const resolvedCheckout = path.resolve(checkoutPath);
@@ -610,7 +657,7 @@ function appendExtraRoBinds(
       for (const sensitive of FORBIDDEN_VERIFIER_HOST_DIRS) {
         const sensitivePath = path.join(hostHome, sensitive);
         if (canonicalSource === sensitivePath || isSameOrInside(sensitivePath, canonicalSource)) {
-          throw new Error(`verifier extraRoBinds must not expose credential directory: ${bind.source}`);
+          throw new Error(`verifier extraRoBinds must not expose credential directory or file: ${bind.source}`);
         }
       }
       const claudeLocalShare = path.join(hostHome, '.local', 'share', 'claude');
@@ -624,12 +671,39 @@ function appendExtraRoBinds(
     const resolvedTarget = bind.target !== undefined ? path.resolve(bind.target) : canonicalSource;
     const canonicalTarget = resolvePathWithExistingAncestor(resolvedTarget);
     if (
+      RESERVED_SANDBOX_MOUNT_TARGETS.has(resolvedTarget) ||
+      RESERVED_SANDBOX_MOUNT_TARGETS.has(canonicalTarget)
+    ) {
+      throw new Error(
+        `extraRoBinds target cannot mount onto reserved system mountpoint: ${bind.target ?? canonicalSource}`,
+      );
+    }
+    if (
       isSameOrInside(canonicalCheckout, resolvedTarget) ||
       isSameOrInside(canonicalCheckout, canonicalTarget) ||
       isSameOrInside(resolvedCheckout, resolvedTarget) ||
       isSameOrInside(resolvedCheckout, canonicalTarget)
     ) {
       throw new Error(`extraRoBinds target must not point inside checkoutPath (use roMounts): ${bind.target ?? canonicalSource}`);
+    }
+    if (
+      isSameOrInside(resolvedTarget, canonicalCheckout) ||
+      isSameOrInside(canonicalTarget, canonicalCheckout) ||
+      isSameOrInside(resolvedTarget, resolvedCheckout) ||
+      isSameOrInside(canonicalTarget, resolvedCheckout)
+    ) {
+      throw new Error(
+        `extraRoBinds target must not be an ancestor of checkoutPath: ${bind.target ?? canonicalSource}`,
+      );
+    }
+    if (
+      sandboxHome !== undefined &&
+      (isSameOrInside(sandboxHome, resolvedTarget) ||
+        isSameOrInside(resolvedTarget, sandboxHome) ||
+        isSameOrInside(sandboxHome, canonicalTarget) ||
+        isSameOrInside(canonicalTarget, sandboxHome))
+    ) {
+      throw new Error(`extraRoBinds target must not overlap sandboxHome: ${bind.target ?? canonicalSource}`);
     }
     if (!seenTargets.has(resolvedTarget)) {
       seenTargets.add(resolvedTarget);
@@ -748,11 +822,11 @@ function validateCredentialBinds(
     const target =
       bind.target !== undefined
         ? path.isAbsolute(bind.target)
-          ? path.normalize(bind.target)
+          ? path.resolve(bind.target)
           : path.resolve(sandboxHome, bind.target)
         : path.join(sandboxHome, path.basename(canonicalSource));
-    if (bind.target !== undefined && !path.isAbsolute(bind.target) && !isSameOrInside(sandboxHome, target)) {
-      throw new Error(`credentialBind relative target escapes sandboxHome: ${bind.target}`);
+    if (!isSameOrInside(sandboxHome, target)) {
+      throw new Error(`credentialBind target escapes sandboxHome: ${bind.target ?? target}`);
     }
     resolved.push({
       flag: bind.readOnly === false ? '--bind' : '--ro-bind',
@@ -819,6 +893,12 @@ export function buildWorkerBwrapArgs(
     throw new Error(`sandboxHome must be a non-root absolute path: ${rawSandboxHome}`);
   }
   if (
+    sandboxHome === '/tmp' &&
+    (options?.stagedHomeDir !== undefined || (profile.homeSeedFiles !== undefined && profile.homeSeedFiles.length > 0))
+  ) {
+    throw new Error('sandboxHome cannot be /tmp when homeSeedFiles or stagedHomeDir is active');
+  }
+  if (
     isSameOrInside(canonicalCheckout, sandboxHome) ||
     isSameOrInside(sandboxHome, canonicalCheckout) ||
     isSameOrInside(resolvedCheckout, sandboxHome) ||
@@ -844,7 +924,15 @@ export function buildWorkerBwrapArgs(
       args.push('--ro-bind', prefix, prefix);
     }
   }
-  appendExtraRoBinds(args, seenTargets, profile.extraRoBinds, profile.checkoutPath, canonicalCheckout, false);
+  appendExtraRoBinds(
+    args,
+    seenTargets,
+    profile.extraRoBinds,
+    profile.checkoutPath,
+    canonicalCheckout,
+    false,
+    sandboxHome,
+  );
 
   // Mount RW checkout BEFORE checkout roMounts so kernel MS_RDONLY overlays win.
   args.push('--bind', canonicalCheckout, canonicalCheckout);
@@ -861,6 +949,8 @@ export function buildWorkerBwrapArgs(
     args.push(cred.flag, cred.source, cred.target);
   }
 
+  const execCommand = resolveSandboxExecCommand(request.command, [...seenTargets, canonicalCheckout]);
+
   args.push('--proc', '/proc', '--dev', '/dev');
   args.push('--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts');
   if (profile.unshareNet === true) {
@@ -869,7 +959,7 @@ export function buildWorkerBwrapArgs(
   args.push('--die-with-parent', '--new-session');
   args.push('--chdir', canonicalCwd);
   args.push('--json-status-fd', '3');
-  args.push('--', request.command, ...request.args);
+  args.push('--', execCommand, ...request.args);
   return args;
 }
 
@@ -904,12 +994,14 @@ export function buildVerifierBwrapArgs(
     args.push('--ro-bind', mount.source, mount.target);
   }
 
+  const execCommand = resolveSandboxExecCommand(request.command, [...seenTargets, canonicalCheckout]);
+
   args.push('--proc', '/proc', '--dev', '/dev');
   args.push('--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net');
   args.push('--die-with-parent', '--new-session');
   args.push('--chdir', canonicalCwd);
   args.push('--json-status-fd', '3');
-  args.push('--', request.command, ...request.args);
+  args.push('--', execCommand, ...request.args);
   return args;
 }
 
