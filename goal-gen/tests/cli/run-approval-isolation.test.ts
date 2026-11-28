@@ -26,7 +26,9 @@ const approvalFiles = [
 const forbiddenModules = [
   '../../backend/src/cli/run-command',
   '../../backend/src/cli/provider-run-v1',
+  '../../backend/src/executors/agx-claude-code-executor',
   '../../backend/src/executors/claude-code-executor',
+  '../../backend/src/executors/claude-process',
   '../../backend/src/extractors/llm-extractor',
   '../../backend/src/orchestrator/orchestrator',
 ];

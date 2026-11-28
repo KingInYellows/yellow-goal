@@ -69,9 +69,11 @@ describe('test-only harness isolation (AGX-R15)', () => {
   });
 
   it('no shipped source passes a worker command: the seam is constructor-only and test-only', () => {
-    // The two modules that define and forward the option are the only ones allowed to name it.
+    // The executor modules that define and forward the option are the only ones allowed to name it.
     const definitions = new Set(
-      ['claude-code-executor.ts', 'real-run-executor.ts'].map((file) => path.join(packageRoot, 'backend', 'src', 'executors', file)),
+      ['agx-claude-code-executor.ts', 'claude-code-executor.ts', 'real-run-executor.ts'].map((file) =>
+        path.join(packageRoot, 'backend', 'src', 'executors', file),
+      ),
     );
     const offenders = sourceFiles(path.join(packageRoot, 'backend', 'src')).filter(
       (file) => !definitions.has(file) && readFileSync(file, 'utf8').includes('workerCommand'),

@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const forbiddenModules = [
   '../../backend/src/cli/run-command',
   '../../backend/src/cli/provider-run-v1',
+  '../../backend/src/executors/agx-claude-code-executor',
   '../../backend/src/executors/claude-code-executor',
+  '../../backend/src/executors/claude-process',
   '../../backend/src/extractors/llm-extractor',
   'node:child_process',
 ];

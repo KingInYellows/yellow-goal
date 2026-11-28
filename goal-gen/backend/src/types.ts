@@ -75,9 +75,9 @@ export interface AgentRun {
    *  back to the engine-measured wall time when the envelope omits it. */
   durationMs?: number;
   /**
-   * Why a real run failed (AGX-R19). Set only when the executor has a `realRun` config: every
-   * real-run failure carries one, including the pre-spawn refusals (`auth-mode-mismatch`,
-   * `worktree-refused`, `mode-rejected`), which never spawn a worker. Legacy runs leave it unset.
+   * Why a real run failed (AGX-R19). Set only by `AgxClaudeCodeExecutor`: every real-run failure
+   * carries one, including the pre-spawn refusals (`auth-mode-mismatch`, `worktree-refused`,
+   * `mode-rejected`), which never spawn a worker. Legacy runs (`ClaudeCodeExecutor`) leave it unset.
    */
   failureClass?: AgentRunFailureClass;
 }

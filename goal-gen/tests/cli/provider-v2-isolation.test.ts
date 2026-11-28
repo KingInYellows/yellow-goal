@@ -48,11 +48,16 @@ describe('provider v2 static isolation (AGX-R26)', () => {
     expect(files.filter((file) => file.startsWith('tests/'))).toEqual([]);
   });
 
-  it('ClaudeCodeExecutor is reached only through the hardened real-run executor, never directly', () => {
-    // The approved worker IS a ClaudeCodeExecutor, constructed in exactly one place from the manifest
-    // (executors/real-run-executor.ts, AGX-R11). Nothing else on the v2 path may import it.
-    const importers = graph.filter((file) => /claude-code-executor['"]/.test(readFileSync(file, 'utf8'))).map(rel);
-    expect(importers).toEqual(['backend/src/executors/real-run-executor.ts']);
+  it('AgxClaudeCodeExecutor is reached only through real-run-executor, and ClaudeCodeExecutor is absent from v2', () => {
+    // The approved worker IS an AgxClaudeCodeExecutor, constructed in exactly one place from the
+    // manifest (executors/real-run-executor.ts, AGX-R11). Legacy ClaudeCodeExecutor is completely
+    // unreachable from the v2 real-run graph (TBX-R1).
+    const files = graph.map(rel);
+    expect(files).not.toContain('backend/src/executors/claude-code-executor.ts');
+    const legacyImporters = graph.filter((file) => /(?:^|\/)claude-code-executor['"]/.test(readFileSync(file, 'utf8'))).map(rel);
+    expect(legacyImporters).toEqual([]);
+    const agxImporters = graph.filter((file) => /agx-claude-code-executor['"]/.test(readFileSync(file, 'utf8'))).map(rel);
+    expect(agxImporters).toEqual(['backend/src/executors/real-run-executor.ts']);
     const specifiers = [...readFileSync(entry, 'utf8').matchAll(SPECIFIER)].map((match) => match[1]!).sort();
     expect(specifiers).toEqual([
       '../events/protocol-stdout-writer', '../events/run-event-emitter', '../real-run/outcome',
@@ -60,9 +65,16 @@ describe('provider v2 static isolation (AGX-R26)', () => {
     ]);
   });
 
-  it('the v2 module and the real-run engine never name bypassPermissions', () => {
-    const own = graph.filter((file) => rel(file).startsWith('backend/src/real-run/') || file === entry || rel(file) === 'backend/src/executors/real-run-executor.ts');
-    expect(own.length).toBeGreaterThan(3);
+  it('the v2 module, real-run engine, and real-run executor stack never name bypassPermissions', () => {
+    const own = graph.filter(
+      (file) =>
+        rel(file).startsWith('backend/src/real-run/') ||
+        file === entry ||
+        rel(file) === 'backend/src/executors/real-run-executor.ts' ||
+        rel(file) === 'backend/src/executors/agx-claude-code-executor.ts' ||
+        rel(file) === 'backend/src/executors/claude-process.ts',
+    );
+    expect(own.length).toBeGreaterThan(5);
     for (const file of own) expect(readFileSync(file, 'utf8'), rel(file)).not.toContain('bypassPermissions');
   });
 
