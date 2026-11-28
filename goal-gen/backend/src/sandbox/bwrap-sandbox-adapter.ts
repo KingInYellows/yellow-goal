@@ -62,6 +62,24 @@ const FORBIDDEN_VERIFIER_HOST_DIRS = new Set([
   '.kube',
   '.docker',
   '.config',
+  '.npm',
+  '.git-credentials',
+  '.netrc',
+  '.cache',
+]);
+
+const EXPLICIT_FORBIDDEN_HOME_DIRS = new Set([
+  '.claude',
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.config',
+  '.npm',
+  '.git-credentials',
+  '.netrc',
+  '.cache',
 ]);
 
 interface LiveSandboxEntry {
@@ -171,26 +189,158 @@ export function resolveExecutableOnPath(binary: string, envPath = process.env.PA
   return null;
 }
 
-function isForbiddenAutoPrefix(dir: string): boolean {
-  const home = process.env.HOME ? safeRealpath(process.env.HOME) : null;
+function resolvePathWithExistingAncestor(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  let cursor = resolved;
+  const tailSegments: string[] = [];
+  while (true) {
+    const real = safeRealpath(cursor);
+    if (real !== null) {
+      return tailSegments.length === 0 ? real : path.join(real, ...tailSegments);
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return resolved;
+    }
+    tailSegments.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+}
+
+function isSafeVersionSegment(segment: string | undefined): boolean {
+  return (
+    segment !== undefined &&
+    segment.length > 0 &&
+    !segment.startsWith('.') &&
+    !segment.includes('/') &&
+    !segment.includes('\0')
+  );
+}
+
+function isAllowedHomeToolchainSegments(
+  segments: readonly string[],
+  allowWorkerClaude: boolean,
+): boolean {
+  if (segments.length === 0) return false;
+  const first = segments[0]!;
+  if (first.startsWith('.claude') || EXPLICIT_FORBIDDEN_HOME_DIRS.has(first)) {
+    return false;
+  }
+  if (first === '.local') {
+    if (segments.length <= 2 || segments[1] === 'bin') {
+      return false;
+    }
+    if (
+      segments[1] === 'share' &&
+      segments[2] === 'mise' &&
+      segments[3] === 'installs' &&
+      segments[4] === 'node' &&
+      isSafeVersionSegment(segments[5])
+    ) {
+      return segments.length === 6 || (segments.length === 7 && segments[6] === 'bin');
+    }
+    if (
+      allowWorkerClaude &&
+      segments[1] === 'share' &&
+      segments[2] === 'claude' &&
+      segments[3] === 'versions' &&
+      isSafeVersionSegment(segments[4])
+    ) {
+      return segments.length === 5 || (segments.length === 6 && segments[5] === 'bin');
+    }
+    return false;
+  }
+  if (
+    first === '.nvm' &&
+    segments[1] === 'versions' &&
+    segments[2] === 'node' &&
+    isSafeVersionSegment(segments[3])
+  ) {
+    return segments.length === 4 || (segments.length === 5 && segments[4] === 'bin');
+  }
+  if (
+    first === '.fnm' &&
+    segments[1] === 'node-versions' &&
+    isSafeVersionSegment(segments[2])
+  ) {
+    return (
+      segments.length === 3 ||
+      (segments.length === 4 && (segments[3] === 'bin' || segments[3] === 'installation')) ||
+      (segments.length === 5 && segments[3] === 'installation' && segments[4] === 'bin')
+    );
+  }
+  return false;
+}
+
+function isForbiddenSingleAutoPrefix(
+  dir: string,
+  homeCandidates: readonly string[],
+  allowWorkerClaude: boolean,
+): boolean {
   if (
     dir === '/' ||
     dir === '/home' ||
+    dir === 'home' ||
     dir === '/etc' ||
     dir === '/tmp' ||
     dir === '/var' ||
     dir === '/mnt' ||
-    dir === '/root'
+    dir === '/root' ||
+    dir === '/opt'
   ) {
     return true;
   }
-  if (home !== null && (dir === home || isSameOrInside(dir, home))) {
+  for (const home of homeCandidates) {
+    if (isSameOrInside(home, dir)) {
+      if (dir === home) {
+        return true;
+      }
+      const rel = path.relative(home, dir);
+      const segments = rel.split(path.sep);
+      if (!isAllowedHomeToolchainSegments(segments, allowWorkerClaude)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isForbiddenAutoPrefix(
+  dir: string,
+  options: { readonly allowWorkerClaude?: boolean } = {},
+): boolean {
+  if (dir === 'home') {
+    return true;
+  }
+  const allowWorkerClaude = options.allowWorkerClaude === true;
+  const homeCandidates: string[] = [];
+  if (process.env.HOME) {
+    const resolvedHome = path.resolve(process.env.HOME);
+    homeCandidates.push(resolvedHome);
+    const realHome = safeRealpath(process.env.HOME);
+    if (realHome !== null && !homeCandidates.includes(realHome)) {
+      homeCandidates.push(realHome);
+    }
+  }
+  const resolvedDir = path.resolve(dir);
+  if (isForbiddenSingleAutoPrefix(resolvedDir, homeCandidates, allowWorkerClaude)) {
+    return true;
+  }
+  const canonicalDir = safeRealpath(resolvedDir);
+  if (
+    canonicalDir !== null &&
+    canonicalDir !== resolvedDir &&
+    isForbiddenSingleAutoPrefix(canonicalDir, homeCandidates, allowWorkerClaude)
+  ) {
     return true;
   }
   return false;
 }
 
-function resolveToolchainPrefixes(command: string): string[] {
+function resolveToolchainPrefixes(
+  command: string,
+  options: { readonly allowWorkerClaude?: boolean } = {},
+): string[] {
   const prefixes: string[] = [];
   const candidates: string[] = [process.execPath];
   const resolvedCommand = resolveExecutableOnPath(command);
@@ -205,16 +355,24 @@ function resolveToolchainPrefixes(command: string): string[] {
       if (
         !isSameOrInside('/usr', prefix) &&
         !/^\/(bin|sbin|lib|lib64)$/.test(prefix) &&
-        !isForbiddenAutoPrefix(prefix)
+        !isForbiddenAutoPrefix(prefix, options)
       ) {
         prefixes.push(prefix);
+      } else if (
+        options.allowWorkerClaude === true &&
+        safeStat(canonicalBin)?.isFile() &&
+        !isSameOrInside('/usr', canonicalBin) &&
+        !isForbiddenAutoPrefix(canonicalBin, options)
+      ) {
+        // Support single-file versioned binary under $HOME/.local/share/claude/versions/<ver>
+        prefixes.push(canonicalBin);
       }
     }
     const rawDir = path.dirname(path.resolve(binPath));
     if (
       !isSameOrInside('/usr', rawDir) &&
       !/^\/(bin|sbin|lib|lib64)$/.test(rawDir) &&
-      !isForbiddenAutoPrefix(rawDir)
+      !isForbiddenAutoPrefix(rawDir, options)
     ) {
       prefixes.push(rawDir);
     }
@@ -296,6 +454,7 @@ interface ResolvedRoMount {
   readonly source: string;
   readonly target: string;
   readonly depth: number;
+  readonly isDirectory: boolean;
 }
 
 function validateAndSortRoMounts(
@@ -346,9 +505,62 @@ function validateAndSortRoMounts(
       source: canonicalSource,
       target: resolvedTarget,
       depth: segments.length,
+      isDirectory: sourceLstat.isDirectory(),
     });
   }
   resolved.sort((a, b) => a.depth - b.depth || a.target.localeCompare(b.target));
+
+  // Validate nested roMounts against the deepest enclosing outer roMount's source
+  // because the outer mount becomes MS_RDONLY before inner mounts execute.
+  for (let j = 0; j < resolved.length; j += 1) {
+    const inner = resolved[j]!;
+    let enclosing: ResolvedRoMount | undefined;
+    for (let i = j - 1; i >= 0; i -= 1) {
+      const candidate = resolved[i]!;
+      if (candidate.target === inner.target) {
+        throw new Error(`duplicate roMount target: ${inner.target}`);
+      }
+      if (isSameOrInside(candidate.target, inner.target)) {
+        enclosing = candidate;
+        break;
+      }
+    }
+    if (enclosing === undefined) continue;
+    if (!enclosing.isDirectory) {
+      throw new Error(
+        `nested roMount target ${inner.target} cannot be mounted inside non-directory roMount ${enclosing.target}`,
+      );
+    }
+    const nestedRel = path.relative(enclosing.target, inner.target);
+    const nestedSegments = nestedRel.split(path.sep);
+    let sourceCursor = enclosing.source;
+    for (let k = 0; k < nestedSegments.length; k += 1) {
+      const seg = nestedSegments[k]!;
+      sourceCursor = path.join(sourceCursor, seg);
+      const st = safeLstat(sourceCursor);
+      if (st === null) {
+        throw new Error(
+          `nested roMount mountpoint does not exist inside outer roMount source: ${sourceCursor}`,
+        );
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(
+          `nested roMount path contains symlink inside outer roMount source: ${sourceCursor}`,
+        );
+      }
+      if (k < nestedSegments.length - 1 && !st.isDirectory()) {
+        throw new Error(
+          `nested roMount intermediate path inside outer roMount source is not a directory: ${sourceCursor}`,
+        );
+      }
+      if (k === nestedSegments.length - 1 && inner.isDirectory !== st.isDirectory()) {
+        throw new Error(
+          `nested roMount target type mismatch inside outer roMount source at ${sourceCursor}`,
+        );
+      }
+    }
+  }
+
   return resolved;
 }
 
@@ -377,10 +589,12 @@ function appendExtraRoBinds(
   args: string[],
   seenTargets: Set<string>,
   extraRoBinds: readonly SandboxReadOnlyMount[] | undefined,
+  checkoutPath: string,
   canonicalCheckout: string,
   rejectSensitiveHome: boolean,
 ): void {
   if (!extraRoBinds) return;
+  const resolvedCheckout = path.resolve(checkoutPath);
   const hostHome = process.env.HOME ? safeRealpath(process.env.HOME) : null;
   for (const bind of extraRoBinds) {
     const lst = safeLstat(bind.source);
@@ -399,35 +613,51 @@ function appendExtraRoBinds(
           throw new Error(`verifier extraRoBinds must not expose credential directory: ${bind.source}`);
         }
       }
+      const claudeLocalShare = path.join(hostHome, '.local', 'share', 'claude');
+      if (canonicalSource === claudeLocalShare || isSameOrInside(claudeLocalShare, canonicalSource)) {
+        throw new Error(`verifier extraRoBinds must not expose credential directory: ${bind.source}`);
+      }
     }
-    const target = bind.target ?? canonicalSource;
-    if (isSameOrInside(canonicalCheckout, target)) {
-      throw new Error(`extraRoBinds target must not point inside checkoutPath (use roMounts): ${target}`);
+    if (bind.target !== undefined && !path.isAbsolute(bind.target)) {
+      throw new Error(`extraRoBinds target must be an absolute path outside checkoutPath (use roMounts): ${bind.target}`);
     }
-    if (!seenTargets.has(target)) {
-      seenTargets.add(target);
-      args.push('--ro-bind', canonicalSource, target);
+    const resolvedTarget = bind.target !== undefined ? path.resolve(bind.target) : canonicalSource;
+    const canonicalTarget = resolvePathWithExistingAncestor(resolvedTarget);
+    if (
+      isSameOrInside(canonicalCheckout, resolvedTarget) ||
+      isSameOrInside(canonicalCheckout, canonicalTarget) ||
+      isSameOrInside(resolvedCheckout, resolvedTarget) ||
+      isSameOrInside(resolvedCheckout, canonicalTarget)
+    ) {
+      throw new Error(`extraRoBinds target must not point inside checkoutPath (use roMounts): ${bind.target ?? canonicalSource}`);
+    }
+    if (!seenTargets.has(resolvedTarget)) {
+      seenTargets.add(resolvedTarget);
+      args.push('--ro-bind', canonicalSource, resolvedTarget);
     }
   }
 }
 
-function buildSandboxPath(command: string): string {
+function buildSandboxPath(
+  command: string,
+  options: { readonly allowWorkerClaude?: boolean } = {},
+): string {
   const dirs: string[] = [];
   const execDir = path.dirname(path.resolve(process.execPath));
   const canonicalExec = safeRealpath(process.execPath);
-  if (!isForbiddenAutoPrefix(execDir)) dirs.push(execDir);
+  if (!isForbiddenAutoPrefix(execDir, options)) dirs.push(execDir);
   if (canonicalExec !== null) {
     const canonicalExecDir = path.dirname(canonicalExec);
-    if (!isForbiddenAutoPrefix(canonicalExecDir)) dirs.push(canonicalExecDir);
+    if (!isForbiddenAutoPrefix(canonicalExecDir, options)) dirs.push(canonicalExecDir);
   }
   const resolvedCommand = resolveExecutableOnPath(command);
   if (resolvedCommand !== null) {
     const cmdDir = path.dirname(resolvedCommand);
-    if (!isForbiddenAutoPrefix(cmdDir)) dirs.push(cmdDir);
+    if (!isForbiddenAutoPrefix(cmdDir, options)) dirs.push(cmdDir);
     const canonicalCmd = safeRealpath(resolvedCommand);
     if (canonicalCmd !== null) {
       const canonicalCmdDir = path.dirname(canonicalCmd);
-      if (!isForbiddenAutoPrefix(canonicalCmdDir)) dirs.push(canonicalCmdDir);
+      if (!isForbiddenAutoPrefix(canonicalCmdDir, options)) dirs.push(canonicalCmdDir);
     }
   }
   const git = resolveExecutableOnPath('git');
@@ -437,9 +667,10 @@ function buildSandboxPath(command: string): string {
 }
 
 export function buildWorkerEnv(profile: WorkerSandboxProfile, command = 'node'): NodeJS.ProcessEnv {
-  const sandboxHome = profile.sandboxHome ?? DEFAULT_SANDBOX_HOME;
+  const rawSandboxHome = profile.sandboxHome ?? DEFAULT_SANDBOX_HOME;
+  const sandboxHome = path.isAbsolute(rawSandboxHome) ? path.resolve(rawSandboxHome) : rawSandboxHome;
   const env: NodeJS.ProcessEnv = {
-    PATH: buildSandboxPath(command),
+    PATH: buildSandboxPath(command, { allowWorkerClaude: true }),
     HOME: sandboxHome,
     TMPDIR: '/tmp',
     LANG: process.env.LANG && process.env.LANG.length > 0 ? process.env.LANG : 'C.UTF-8',
@@ -520,6 +751,9 @@ function validateCredentialBinds(
           ? path.normalize(bind.target)
           : path.resolve(sandboxHome, bind.target)
         : path.join(sandboxHome, path.basename(canonicalSource));
+    if (bind.target !== undefined && !path.isAbsolute(bind.target) && !isSameOrInside(sandboxHome, target)) {
+      throw new Error(`credentialBind relative target escapes sandboxHome: ${bind.target}`);
+    }
     resolved.push({
       flag: bind.readOnly === false ? '--bind' : '--ro-bind',
       source: canonicalSource,
@@ -574,10 +808,23 @@ export function buildWorkerBwrapArgs(
   options?: { stagedHomeDir?: string },
 ): string[] {
   const { canonicalCheckout, canonicalCwd } = validateCheckoutAndCwd(profile.checkoutPath, request.cwd);
+  const resolvedCheckout = path.resolve(profile.checkoutPath);
   const roMounts = validateAndSortRoMounts(profile.checkoutPath, canonicalCheckout, profile.roMounts);
-  const sandboxHome = profile.sandboxHome ?? DEFAULT_SANDBOX_HOME;
-  if (!path.isAbsolute(sandboxHome) || sandboxHome === '/') {
-    throw new Error(`sandboxHome must be a non-root absolute path: ${sandboxHome}`);
+  const rawSandboxHome = profile.sandboxHome ?? DEFAULT_SANDBOX_HOME;
+  if (!path.isAbsolute(rawSandboxHome)) {
+    throw new Error(`sandboxHome must be a non-root absolute path: ${rawSandboxHome}`);
+  }
+  const sandboxHome = path.resolve(rawSandboxHome);
+  if (sandboxHome === '/') {
+    throw new Error(`sandboxHome must be a non-root absolute path: ${rawSandboxHome}`);
+  }
+  if (
+    isSameOrInside(canonicalCheckout, sandboxHome) ||
+    isSameOrInside(sandboxHome, canonicalCheckout) ||
+    isSameOrInside(resolvedCheckout, sandboxHome) ||
+    isSameOrInside(sandboxHome, resolvedCheckout)
+  ) {
+    throw new Error(`sandboxHome must not overlap checkoutPath: ${rawSandboxHome}`);
   }
   const credentialBinds = validateCredentialBinds(profile.credentialBinds, sandboxHome);
 
@@ -585,14 +832,19 @@ export function buildWorkerBwrapArgs(
   const seenTargets = new Set<string>();
 
   appendSystemRootMounts(args, seenTargets);
-  for (const prefix of resolveToolchainPrefixes(request.command)) {
+  appendMinimalEtcMounts(args, seenTargets, profile.unshareNet !== true);
+
+  // Mount private /tmp BEFORE extraRoBinds, checkout, roMounts, and sandboxHome
+  // so checkouts or sandboxHome materialized under /tmp are never shadowed.
+  args.push('--tmpfs', '/tmp');
+
+  for (const prefix of resolveToolchainPrefixes(request.command, { allowWorkerClaude: true })) {
     if (!isSameOrInside(canonicalCheckout, prefix) && !seenTargets.has(prefix)) {
       seenTargets.add(prefix);
       args.push('--ro-bind', prefix, prefix);
     }
   }
-  appendMinimalEtcMounts(args, seenTargets, profile.unshareNet !== true);
-  appendExtraRoBinds(args, seenTargets, profile.extraRoBinds, canonicalCheckout, false);
+  appendExtraRoBinds(args, seenTargets, profile.extraRoBinds, profile.checkoutPath, canonicalCheckout, false);
 
   // Mount RW checkout BEFORE checkout roMounts so kernel MS_RDONLY overlays win.
   args.push('--bind', canonicalCheckout, canonicalCheckout);
@@ -600,10 +852,9 @@ export function buildWorkerBwrapArgs(
     args.push('--ro-bind', mount.source, mount.target);
   }
 
-  args.push('--tmpfs', '/tmp');
   if (options?.stagedHomeDir !== undefined) {
     args.push('--bind', options.stagedHomeDir, sandboxHome);
-  } else {
+  } else if (sandboxHome !== '/tmp') {
     args.push('--tmpfs', sandboxHome);
   }
   for (const cred of credentialBinds) {
@@ -633,14 +884,19 @@ export function buildVerifierBwrapArgs(
   const seenTargets = new Set<string>();
 
   appendSystemRootMounts(args, seenTargets);
-  for (const prefix of resolveToolchainPrefixes(request.command)) {
+  appendMinimalEtcMounts(args, seenTargets, false);
+
+  // Mount private /tmp BEFORE extraRoBinds, checkout, and roMounts
+  // so checkouts materialized under /tmp are never shadowed.
+  args.push('--tmpfs', '/tmp');
+
+  for (const prefix of resolveToolchainPrefixes(request.command, { allowWorkerClaude: false })) {
     if (!isSameOrInside(canonicalCheckout, prefix) && !seenTargets.has(prefix)) {
       seenTargets.add(prefix);
       args.push('--ro-bind', prefix, prefix);
     }
   }
-  appendMinimalEtcMounts(args, seenTargets, false);
-  appendExtraRoBinds(args, seenTargets, profile.extraRoBinds, canonicalCheckout, true);
+  appendExtraRoBinds(args, seenTargets, profile.extraRoBinds, profile.checkoutPath, canonicalCheckout, true);
 
   // Mount RW checkout BEFORE checkout roMounts so kernel MS_RDONLY overlays win.
   args.push('--bind', canonicalCheckout, canonicalCheckout);
@@ -648,7 +904,6 @@ export function buildVerifierBwrapArgs(
     args.push('--ro-bind', mount.source, mount.target);
   }
 
-  args.push('--tmpfs', '/tmp');
   args.push('--proc', '/proc', '--dev', '/dev');
   args.push('--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net');
   args.push('--die-with-parent', '--new-session');
@@ -1239,16 +1494,15 @@ export class BwrapSandboxAdapter implements SandboxAdapter {
     const probeArgs: string[] = [];
     const seenTargets = new Set<string>();
     appendSystemRootMounts(probeArgs, seenTargets);
-    for (const prefix of resolveToolchainPrefixes(process.execPath)) {
+    appendMinimalEtcMounts(probeArgs, seenTargets, false);
+    probeArgs.push('--tmpfs', '/tmp');
+    for (const prefix of resolveToolchainPrefixes(process.execPath, { allowWorkerClaude: false })) {
       if (!seenTargets.has(prefix)) {
         seenTargets.add(prefix);
         probeArgs.push('--ro-bind', prefix, prefix);
       }
     }
-    appendMinimalEtcMounts(probeArgs, seenTargets, false);
     probeArgs.push(
-      '--tmpfs',
-      '/tmp',
       '--proc',
       '/proc',
       '--dev',

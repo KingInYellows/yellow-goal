@@ -261,10 +261,14 @@ describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TB
     mkdirSync(deepSource, { recursive: true });
     mkdirSync(shallowSource, { recursive: true });
 
+    const extraRoDir = path.join(dir, 'extra-toolchain');
+    mkdirSync(extraRoDir, { recursive: true });
+
     const workerArgs = buildWorkerBwrapArgs(
       {
         checkoutPath: checkout,
         authMode: 'subscription',
+        extraRoBinds: [{ source: extraRoDir }],
         roMounts: [
           { source: deepSource, target: path.join(checkout, 'packages', 'app', 'node_modules') },
           { source: shallowSource, target: path.join(checkout, 'node_modules') },
@@ -273,10 +277,15 @@ describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TB
       { command: process.execPath, args: ['-v'], cwd: checkout, timeoutMs: 2_000 },
     );
 
+    const tmpfsIdx = workerArgs.indexOf('--tmpfs');
+    const extraRoIdx = workerArgs.indexOf(extraRoDir);
     const bindIdx = workerArgs.indexOf('--bind');
     const shallowIdx = workerArgs.indexOf(shallowSource);
     const deepIdx = workerArgs.indexOf(deepSource);
-    expect(bindIdx).toBeGreaterThanOrEqual(0);
+    expect(tmpfsIdx).toBeGreaterThanOrEqual(0);
+    expect(extraRoIdx).toBeGreaterThan(tmpfsIdx);
+    expect(bindIdx).toBeGreaterThan(extraRoIdx);
+    expect(workerArgs[tmpfsIdx + 1]).toBe('/tmp');
     expect(shallowIdx).toBeGreaterThan(bindIdx);
     expect(deepIdx).toBeGreaterThan(shallowIdx);
     expect(workerArgs).toContain('--tmpfs');
@@ -288,6 +297,41 @@ describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TB
     expect(workerArgs).toContain('--die-with-parent');
     expect(workerArgs).toContain('--new-session');
     expect(workerArgs).not.toContain('--unshare-net');
+
+    const tmpHomeWorkerArgs = buildWorkerBwrapArgs(
+      {
+        checkoutPath: checkout,
+        authMode: 'subscription',
+        roMounts: [{ source: shallowSource, target: 'node_modules' }],
+        sandboxHome: '/tmp/sandbox-home',
+      },
+      { command: process.execPath, args: ['-v'], cwd: checkout, timeoutMs: 2_000 },
+    );
+    const tmpHomeTmpfsIdx = tmpHomeWorkerArgs.indexOf('--tmpfs');
+    const tmpHomeBindIdx = tmpHomeWorkerArgs.indexOf('--bind');
+    const tmpHomeMountIdx = tmpHomeWorkerArgs.indexOf('/tmp/sandbox-home');
+    expect(tmpHomeTmpfsIdx).toBeGreaterThanOrEqual(0);
+    expect(tmpHomeWorkerArgs[tmpHomeTmpfsIdx + 1]).toBe('/tmp');
+    expect(tmpHomeTmpfsIdx).toBeLessThan(tmpHomeBindIdx);
+    expect(tmpHomeMountIdx).toBeGreaterThan(tmpHomeBindIdx);
+
+    const stagedDir = makeTempDir('goal-gen-bwrap-staged-');
+    const stagedTmpHomeWorkerArgs = buildWorkerBwrapArgs(
+      {
+        checkoutPath: checkout,
+        authMode: 'subscription',
+        roMounts: [],
+        sandboxHome: '/tmp/sandbox-home',
+      },
+      { command: process.execPath, args: ['-v'], cwd: checkout, timeoutMs: 2_000 },
+      { stagedHomeDir: stagedDir },
+    );
+    expect(stagedTmpHomeWorkerArgs.indexOf('--tmpfs')).toBeLessThan(
+      stagedTmpHomeWorkerArgs.indexOf('--bind'),
+    );
+    expect(stagedTmpHomeWorkerArgs.indexOf(stagedDir)).toBeGreaterThan(
+      stagedTmpHomeWorkerArgs.indexOf('--bind'),
+    );
 
     const netIsolatedWorkerArgs = buildWorkerBwrapArgs(
       {
@@ -303,13 +347,237 @@ describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TB
     const verifierArgs = buildVerifierBwrapArgs(
       {
         checkoutPath: checkout,
+        extraRoBinds: [{ source: extraRoDir }],
         roMounts: [{ source: shallowSource, target: 'node_modules' }],
       },
       { command: process.execPath, args: ['-v'], cwd: checkout, timeoutMs: 2_000 },
     );
+    const verifierTmpfsIdx = verifierArgs.indexOf('--tmpfs');
+    const verifierExtraRoIdx = verifierArgs.indexOf(extraRoDir);
+    const verifierBindIdx = verifierArgs.indexOf('--bind');
+    expect(verifierTmpfsIdx).toBeGreaterThanOrEqual(0);
+    expect(verifierArgs[verifierTmpfsIdx + 1]).toBe('/tmp');
+    expect(verifierExtraRoIdx).toBeGreaterThan(verifierTmpfsIdx);
+    expect(verifierBindIdx).toBeGreaterThan(verifierExtraRoIdx);
     expect(verifierArgs).toContain('--unshare-net');
     expect(verifierArgs).not.toContain('/etc/resolv.conf');
-    expect(verifierArgs.indexOf(shallowSource)).toBeGreaterThan(verifierArgs.indexOf('--bind'));
+    expect(verifierArgs.indexOf(shallowSource)).toBeGreaterThan(verifierBindIdx);
+  });
+
+  it('never auto-mounts $HOME credential trees (.claude, .local, ~/bin) and scopes versioned leaves', () => {
+    const dir = makeTempDir('goal-gen-bwrap-home-prefix-');
+    const fakeHome = path.join(dir, 'fake-home');
+    const checkout = path.join(dir, 'checkout');
+    const claudeBinDir = path.join(fakeHome, '.claude', 'bin');
+    const localBinDir = path.join(fakeHome, '.local', 'bin');
+    const userBinDir = path.join(fakeHome, 'bin');
+    const miseNodeLeaf = path.join(fakeHome, '.local', 'share', 'mise', 'installs', 'node', '22.22.2');
+    const miseNodeBinDir = path.join(miseNodeLeaf, 'bin');
+    const claudeVerLeaf = path.join(fakeHome, '.local', 'share', 'claude', 'versions', '2.1.5');
+    const claudeVerBinDir = path.join(claudeVerLeaf, 'bin');
+
+    mkdirSync(checkout, { recursive: true });
+    mkdirSync(claudeBinDir, { recursive: true });
+    mkdirSync(localBinDir, { recursive: true });
+    mkdirSync(userBinDir, { recursive: true });
+    mkdirSync(miseNodeBinDir, { recursive: true });
+    mkdirSync(claudeVerBinDir, { recursive: true });
+
+    const claudeHiddenBin = path.join(claudeBinDir, 'claude');
+    const localToolBin = path.join(localBinDir, 'tool');
+    const userToolBin = path.join(userBinDir, 'tool');
+    const miseNodeBin = path.join(miseNodeBinDir, 'node');
+    const claudeVerBin = path.join(claudeVerBinDir, 'claude');
+    for (const bin of [claudeHiddenBin, localToolBin, userToolBin, miseNodeBin, claudeVerBin]) {
+      writeExecutableScript(bin, '#!/usr/bin/env sh\nexit 0\n');
+    }
+
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = fakeHome;
+
+      for (const cmd of [claudeHiddenBin, localToolBin, userToolBin]) {
+        const verifierArgs = buildVerifierBwrapArgs(
+          { checkoutPath: checkout, roMounts: [] },
+          { command: cmd, args: [], cwd: checkout, timeoutMs: 1_000 },
+        );
+        const workerArgs = buildWorkerBwrapArgs(
+          { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+          { command: cmd, args: [], cwd: checkout, timeoutMs: 1_000 },
+        );
+        for (const args of [verifierArgs, workerArgs]) {
+          expect(args).not.toContain(fakeHome);
+          expect(args).not.toContain(path.join(fakeHome, '.claude'));
+          expect(args).not.toContain(claudeBinDir);
+          expect(args).not.toContain(path.join(fakeHome, '.local'));
+          expect(args).not.toContain(localBinDir);
+          expect(args).not.toContain(userBinDir);
+        }
+        expect(buildVerifierEnv({ checkoutPath: checkout, roMounts: [] }, cmd).PATH).not.toContain(fakeHome);
+        expect(
+          buildWorkerEnv({ checkoutPath: checkout, roMounts: [], authMode: 'subscription' }, cmd).PATH,
+        ).not.toContain(fakeHome);
+      }
+
+      // Node version-manager leaf is allowed, but never its parent roots (.local, .local/share).
+      const verifierNodeArgs = buildVerifierBwrapArgs(
+        { checkoutPath: checkout, roMounts: [] },
+        { command: miseNodeBin, args: [], cwd: checkout, timeoutMs: 1_000 },
+      );
+      expect(verifierNodeArgs).toContain(miseNodeLeaf);
+      expect(verifierNodeArgs).not.toContain(path.join(fakeHome, '.local'));
+      expect(verifierNodeArgs).not.toContain(path.join(fakeHome, '.local', 'share'));
+
+      // Worker-only Claude versioned leaf is allowed for worker, NEVER for verifier.
+      const workerClaudeArgs = buildWorkerBwrapArgs(
+        { checkoutPath: checkout, roMounts: [], authMode: 'subscription' },
+        { command: claudeVerBin, args: [], cwd: checkout, timeoutMs: 1_000 },
+      );
+      expect(workerClaudeArgs).toContain(claudeVerLeaf);
+      expect(workerClaudeArgs).not.toContain(path.join(fakeHome, '.local'));
+      expect(workerClaudeArgs).not.toContain(path.join(fakeHome, '.local', 'share'));
+      expect(workerClaudeArgs).not.toContain(path.join(fakeHome, '.local', 'share', 'claude'));
+      expect(workerClaudeArgs).not.toContain(path.join(fakeHome, '.local', 'share', 'claude', 'versions'));
+
+      const verifierClaudeArgs = buildVerifierBwrapArgs(
+        { checkoutPath: checkout, roMounts: [] },
+        { command: claudeVerBin, args: [], cwd: checkout, timeoutMs: 1_000 },
+      );
+      expect(verifierClaudeArgs).not.toContain(claudeVerLeaf);
+      expect(verifierClaudeArgs).not.toContain(claudeVerBinDir);
+      expect(buildVerifierEnv({ checkoutPath: checkout, roMounts: [] }, claudeVerBin).PATH).not.toContain(
+        '.local/share/claude',
+      );
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+  });
+
+  it('rejects extraRoBinds targeting symlinked checkoutPath, invalid nested roMounts, credentialBind escapes, and sandboxHome overlap', () => {
+    const dir = makeTempDir('goal-gen-bwrap-hardening-');
+    const realCheckout = path.join(dir, 'real-checkout');
+    const symCheckout = path.join(dir, 'sym-checkout');
+    const depsOuter = path.join(dir, 'deps-outer');
+    const depsInner = path.join(dir, 'deps-inner');
+    const credFile = path.join(dir, 'cred.json');
+    mkdirSync(realCheckout, { recursive: true });
+    mkdirSync(depsOuter, { recursive: true });
+    mkdirSync(depsInner, { recursive: true });
+    writeFileSync(credFile, '{"token":"test"}', 'utf8');
+    symlinkSync(realCheckout, symCheckout);
+
+    // extraRoBinds targeting inside symlinked checkoutPath or using relative target
+    expect(() =>
+      buildVerifierBwrapArgs(
+        {
+          checkoutPath: symCheckout,
+          roMounts: [],
+          extraRoBinds: [{ source: depsOuter, target: path.join(symCheckout, 'bypass_ro') }],
+        },
+        { command: 'true', args: [], cwd: symCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/checkoutPath/);
+
+    expect(() =>
+      buildWorkerBwrapArgs(
+        {
+          checkoutPath: symCheckout,
+          roMounts: [],
+          authMode: 'subscription',
+          extraRoBinds: [{ source: depsOuter, target: 'relative_bypass' }],
+        },
+        { command: 'true', args: [], cwd: symCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/checkoutPath/);
+
+    // Invalid nested roMount: missing mountpoint inside outer roMount.source
+    expect(() =>
+      buildVerifierBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [
+            { source: depsOuter, target: 'nested_deps' },
+            { source: depsInner, target: 'nested_deps/missing_sub/inner' },
+          ],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/nested roMount mountpoint does not exist/);
+
+    // Invalid nested roMount: symlink inside outer roMount.source
+    const outside = path.join(dir, 'outside');
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, path.join(depsOuter, 'sym_sub'));
+    expect(() =>
+      buildVerifierBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [
+            { source: depsOuter, target: 'nested_deps' },
+            { source: depsInner, target: 'nested_deps/sym_sub/inner' },
+          ],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/symlink/);
+
+    // Invalid nested roMount: type mismatch inside outer roMount.source
+    writeFileSync(path.join(depsOuter, 'file_slot'), 'not-a-dir', 'utf8');
+    expect(() =>
+      buildVerifierBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [
+            { source: depsOuter, target: 'nested_deps' },
+            { source: depsInner, target: 'nested_deps/file_slot' },
+          ],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/type mismatch/);
+
+    // Valid nested roMount: real subdir inside outer roMount.source with matching type
+    mkdirSync(path.join(depsOuter, 'valid_sub', 'inner'), { recursive: true });
+    const validNestedArgs = buildVerifierBwrapArgs(
+      {
+        checkoutPath: realCheckout,
+        roMounts: [
+          { source: depsInner, target: 'nested_deps/valid_sub/inner' },
+          { source: depsOuter, target: 'nested_deps' },
+        ],
+      },
+      { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+    );
+    expect(validNestedArgs.indexOf(depsOuter)).toBeLessThan(validNestedArgs.indexOf(depsInner));
+
+    // credentialBinds relative target escaping sandboxHome
+    expect(() =>
+      buildWorkerBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [],
+          authMode: 'subscription',
+          credentialBinds: [{ source: credFile, target: '../outside_home_escape' }],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      ),
+    ).toThrow(/escapes sandboxHome/);
+
+    // sandboxHome overlapping checkoutPath (equal, inside, and parent)
+    for (const badHome of [realCheckout, path.join(realCheckout, 'subhome'), path.dirname(realCheckout)]) {
+      expect(() =>
+        buildWorkerBwrapArgs(
+          {
+            checkoutPath: realCheckout,
+            roMounts: [],
+            authMode: 'subscription',
+            sandboxHome: badHome,
+          },
+          { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/overlap checkoutPath/);
+    }
   });
 
   it('rejects cwd escapes and symlinked/escaping roMounts before spawn', () => {
