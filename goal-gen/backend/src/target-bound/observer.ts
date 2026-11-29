@@ -6,18 +6,21 @@
  * verifies pre/post roMounts provenance digests, and records evidence via the installed
  * `acceptance record` CLI boundary.
  */
-import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
-  rmSync,
   statSync,
   writeFileSync,
   type Stats,
@@ -32,6 +35,7 @@ import {
   type AcceptanceEvidenceRecord,
 } from '../cli/acceptance-evidence';
 import { ObservedFixtureError, RunApprovalError } from '../cli/errors';
+import { DIRECTORY_NOFOLLOW_FLAGS, O_NOFOLLOW_FLAG, pathThroughFd } from '../cli/fd-path';
 import { sha256File, sha256Hex } from '../cli/implementation-revision';
 import { RECORDER_OUTPUT_LIMIT, runBoundedArgv } from '../cli/observed-fixture-child';
 import type { RecorderInvocation } from '../cli/observed-fixture-decider';
@@ -131,10 +135,69 @@ function walkRepoExcludingRoMounts(
   }
 }
 
-function findEmptyDirsExcludingRoMounts(repo: string, roMounts: readonly string[]): string[] {
+interface CommitTreeMetadata {
+  readonly trackedRoMounts: ReadonlySet<string>;
+  readonly trackedGitlinks: ReadonlyMap<string, Buffer>;
+}
+
+function readCommitTreeMetadata(
+  metaGitDir: string,
+  metaCwd: string,
+  candidateCommit: string,
+  roMounts: readonly string[],
+): CommitTreeMetadata {
+  const res = runTargetBoundGit(
+    [`--git-dir=${metaGitDir}`, '-c', 'core.quotePath=false', 'ls-tree', '--full-tree', '-r', '-z', candidateCommit],
+    metaCwd,
+    { env: buildTargetBoundGitEnv({ GIT_DIR: metaGitDir }) },
+  );
+  if (res.status !== 0) {
+    throw new Error(`ls-tree failed for ${candidateCommit}: ${res.stderr.trim()}`);
+  }
+  const trackedRoMounts = new Set<string>();
+  const trackedGitlinks = new Map<string, Buffer>();
+
+  for (const record of res.stdout.split('\0')) {
+    if (record === '') continue;
+    const tabIdx = record.indexOf('\t');
+    if (tabIdx === -1) {
+      throw new Error(`unexpected ls-tree record format: ${record}`);
+    }
+    const header = record.slice(0, tabIdx);
+    const entryPath = record.slice(tabIdx + 1);
+    const parts = header.split(' ');
+    if (parts.length !== 3) {
+      throw new Error(`unexpected ls-tree header format: ${header}`);
+    }
+    const mode = parts[0]!;
+    const type = parts[1]!;
+    const oidHex = parts[2]!;
+
+    for (const mount of roMounts) {
+      if (entryPath === mount || entryPath.startsWith(`${mount}/`)) {
+        trackedRoMounts.add(mount);
+      }
+    }
+    if (mode === '160000') {
+      if (type !== 'commit' || !/^[0-9a-f]{40}$/.test(oidHex)) {
+        throw new Error(`invalid gitlink entry in ${candidateCommit}: ${record}`);
+      }
+      trackedGitlinks.set(entryPath, Buffer.from(oidHex, 'hex'));
+    }
+  }
+
+  return { trackedRoMounts, trackedGitlinks };
+}
+
+function findEmptyDirsExcludingRoMounts(
+  repo: string,
+  roMounts: readonly string[],
+  trackedGitlinks: ReadonlyMap<string, Buffer>,
+): string[] {
   const found: string[] = [];
   walkRepoExcludingRoMounts(repo, repo, roMounts, (full, _name, relPosix, stat) => {
     if (!stat.isDirectory()) return;
+    if (trackedGitlinks.has(relPosix)) return;
     if (readdirSync(full).length === 0) found.push(relPosix);
   });
   return found;
@@ -162,45 +225,77 @@ function findEscapingSymlinksExcludingRoMounts(repo: string, roMounts: readonly 
   return found;
 }
 
-function listGitlinks(repo: string): string[] {
-  const res = runTargetBoundGit(['-C', repo, '-c', 'core.quotePath=false', 'ls-files', '-s'], repo);
-  if (res.status !== 0) return [];
-  return res.stdout
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith('160000 '))
-    .map((line) => line.split(/\s+/).slice(3).join(' '))
-    .filter((value) => value.length > 0);
+function isGitlinkDirectoryClean(canonCheckout: string, gitlinkRel: string): boolean {
+  const segments = gitlinkRel.split('/');
+  const opened: number[] = [];
+  try {
+    let dirFd = openSync(canonCheckout, DIRECTORY_NOFOLLOW_FLAGS);
+    opened.push(dirFd);
+    let dirPath = canonCheckout;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      const viaFd = path.join(pathThroughFd(dirFd, dirPath), seg);
+      const st = lstatSync(viaFd);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return false;
+      }
+      const nextFd = openSync(viaFd, DIRECTORY_NOFOLLOW_FLAGS);
+      opened.push(nextFd);
+      const held = fstatSync(nextFd);
+      if (!held.isDirectory() || held.dev !== st.dev || held.ino !== st.ino) {
+        return false;
+      }
+      dirFd = nextFd;
+      dirPath = path.join(dirPath, seg);
+    }
+    const entries = readdirSync(pathThroughFd(dirFd, dirPath));
+    return entries.length === 0;
+  } catch {
+    return false;
+  } finally {
+    for (let i = opened.length - 1; i >= 0; i -= 1) {
+      try {
+        closeSync(opened[i]!);
+      } catch {
+        // already closed
+      }
+    }
+  }
 }
 
-function submoduleExtraPaths(repo: string): string[] {
+function submoduleExtraPaths(
+  canonCheckout: string,
+  roMounts: readonly string[],
+  trackedGitlinks: ReadonlyMap<string, Buffer>,
+): string[] {
   const dirty: string[] = [];
-  for (const gitlink of listGitlinks(repo)) {
-    const inner = path.join(repo, gitlink);
-    const status = spawnSync('git', ['-C', inner, 'status', '--porcelain', '--ignored'], {
-      encoding: 'utf8',
-      env: buildTargetBoundGitEnv(),
-      timeout: 15_000,
-    });
-    if (status.status !== 0 || (status.stdout ?? '').trim() !== '') dirty.push(gitlink);
+  for (const gitlink of trackedGitlinks.keys()) {
+    if (isInsideRoMount(gitlink, roMounts)) continue;
+    if (!isGitlinkDirectoryClean(canonCheckout, gitlink)) {
+      dirty.push(gitlink);
+    }
   }
   return dirty;
 }
 
 function realIndexDirty(repo: string): boolean {
-  const cached = runTargetBoundGit(['-C', repo, 'diff', '--cached', '--quiet'], repo);
+  const cached = runTargetBoundGit(
+    ['-C', repo, 'diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv'],
+    repo,
+  );
   return cached.status !== 0;
 }
 
 function collectPreconditionFaultsExcludingRoMounts(
   repo: string,
   roMounts: readonly string[],
+  trackedGitlinks: ReadonlyMap<string, Buffer>,
 ): ObservationFault[] {
   const faults: ObservationFault[] = [];
   if (realIndexDirty(repo)) {
     faults.push({ code: 'REAL_INDEX_DIRTY', message: 'real index is not clean before observation' });
   }
-  const empty = findEmptyDirsExcludingRoMounts(repo, roMounts);
+  const empty = findEmptyDirsExcludingRoMounts(repo, roMounts, trackedGitlinks);
   if (empty.length > 0) {
     faults.push({ code: 'EMPTY_DIRECTORY', message: `empty directories before measurement: ${empty.join(', ')}` });
   }
@@ -212,7 +307,7 @@ function collectPreconditionFaultsExcludingRoMounts(
   if (escaping.length > 0) {
     faults.push({ code: 'ESCAPING_SYMLINK', message: `escaping symlink: ${escaping.join(', ')}` });
   }
-  const dirtySubs = submoduleExtraPaths(repo);
+  const dirtySubs = submoduleExtraPaths(repo, roMounts, trackedGitlinks);
   if (dirtySubs.length > 0) {
     faults.push({ code: 'SUBMODULE_DIRTY', message: `dirty or extra-path submodule: ${dirtySubs.join(', ')}` });
   }
@@ -222,58 +317,215 @@ function collectPreconditionFaultsExcludingRoMounts(
 function leftoverMutationReasonExcludingRoMounts(
   repo: string,
   roMounts: readonly string[],
+  trackedGitlinks: ReadonlyMap<string, Buffer>,
 ): string | undefined {
-  if (findEmptyDirsExcludingRoMounts(repo, roMounts).length > 0) return MUTATED_CANDIDATE_REASON;
+  if (findEmptyDirsExcludingRoMounts(repo, roMounts, trackedGitlinks).length > 0) return MUTATED_CANDIDATE_REASON;
   if (findNestedGitExcludingRoMounts(repo, roMounts).length > 0) return MUTATED_CANDIDATE_REASON;
   if (findEscapingSymlinksExcludingRoMounts(repo, roMounts).length > 0) return MUTATED_CANDIDATE_REASON;
-  if (submoduleExtraPaths(repo).length > 0) return MUTATED_CANDIDATE_REASON;
+  if (submoduleExtraPaths(repo, roMounts, trackedGitlinks).length > 0) return MUTATED_CANDIDATE_REASON;
   return undefined;
 }
 
-function trackedRoMountsInCommit(repo: string, candidateCommit: string, roMounts: readonly string[]): Set<string> {
-  const tracked = new Set<string>();
-  for (const mount of roMounts) {
-    const res = runTargetBoundGit(['-C', repo, 'ls-tree', '-r', '-z', '--name-only', candidateCommit, '--', mount], repo);
-    if (res.status === 0 && res.stdout.trim() !== '') {
-      tracked.add(mount);
+const FILE_OPEN_FLAGS = fsConstants.O_RDONLY | O_NOFOLLOW_FLAG | (fsConstants.O_NONBLOCK ?? 0);
+const TREE_READ_CHUNK_BYTES = 65_536;
+
+interface GitTreeEntry {
+  readonly name: string;
+  readonly mode: '100644' | '100755' | '120000' | '40000' | '160000';
+  readonly isDir: boolean;
+  readonly sha1Raw: Buffer;
+}
+
+function isUntrackedRoMount(
+  relPosix: string,
+  roMounts: readonly string[],
+  trackedRoMounts: ReadonlySet<string>,
+): boolean {
+  return roMounts.some(
+    (mount) => !trackedRoMounts.has(mount) && (relPosix === mount || relPosix.startsWith(`${mount}/`)),
+  );
+}
+
+function hashGitBlobBytes(bytes: Buffer): Buffer {
+  return createHash('sha1')
+    .update(`blob ${bytes.length}\0`, 'utf8')
+    .update(bytes)
+    .digest();
+}
+
+function hashRegularFileBlob(fd: number, expectedSize: number, relPosix: string): Buffer {
+  const hash = createHash('sha1');
+  hash.update(`blob ${expectedSize}\0`, 'utf8');
+  const buf = Buffer.allocUnsafe(TREE_READ_CHUNK_BYTES);
+  let totalRead = 0;
+  for (;;) {
+    const n = readSync(fd, buf, 0, buf.length, null);
+    if (n === 0) break;
+    hash.update(buf.subarray(0, n));
+    totalRead += n;
+    if (totalRead > expectedSize) {
+      throw new Error(`file ${relPosix} grew during tree measurement`);
     }
   }
-  return tracked;
+  if (totalRead !== expectedSize) {
+    throw new Error(`file ${relPosix} size changed during tree measurement (${totalRead} !== ${expectedSize})`);
+  }
+  return hash.digest();
+}
+
+function treeEntrySortKey(entry: GitTreeEntry): Buffer {
+  return Buffer.from(entry.isDir ? `${entry.name}/` : entry.name, 'utf8');
+}
+
+function hashDirectoryTree(
+  dirFd: number,
+  dirPath: string,
+  relPrefix: string,
+  roMounts: readonly string[],
+  trackedRoMounts: ReadonlySet<string>,
+  trackedGitlinks: ReadonlyMap<string, Buffer>,
+): Buffer | undefined {
+  const dirViaFd = pathThroughFd(dirFd, dirPath);
+  const names = readdirSync(dirViaFd);
+  const entries: GitTreeEntry[] = [];
+
+  for (const name of names) {
+    if (relPrefix === '' && name === '.git') continue;
+    const relPosix = relPrefix === '' ? name : `${relPrefix}/${name}`;
+    if (isUntrackedRoMount(relPosix, roMounts, trackedRoMounts)) continue;
+    if (name === '.git') {
+      throw new Error(`nested .git entry encountered during tree measurement: ${relPosix}`);
+    }
+
+    const entryViaFd = path.join(dirViaFd, name);
+    const entryFallback = path.join(dirPath, name);
+    const st = lstatSync(entryViaFd);
+
+    const gitlinkOid = trackedGitlinks.get(relPosix);
+    if (gitlinkOid !== undefined) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`tracked gitlink ${relPosix} is not a directory`);
+      }
+      const subFd = openSync(entryViaFd, DIRECTORY_NOFOLLOW_FLAGS);
+      try {
+        const held = fstatSync(subFd);
+        if (!held.isDirectory() || held.dev !== st.dev || held.ino !== st.ino) {
+          throw new Error(`tracked gitlink ${relPosix} changed during tree measurement`);
+        }
+        if (readdirSync(pathThroughFd(subFd, entryFallback)).length > 0) {
+          throw new Error(`tracked gitlink ${relPosix} is not empty`);
+        }
+      } finally {
+        try {
+          closeSync(subFd);
+        } catch {
+          // already closed
+        }
+      }
+      entries.push({ name, mode: '160000', isDir: false, sha1Raw: gitlinkOid });
+      continue;
+    }
+
+    if (st.isSymbolicLink()) {
+      const target = readlinkSync(entryViaFd, 'buffer');
+      entries.push({
+        name,
+        mode: '120000',
+        isDir: false,
+        sha1Raw: hashGitBlobBytes(target),
+      });
+      continue;
+    }
+
+    if (st.isDirectory()) {
+      const subFd = openSync(entryViaFd, DIRECTORY_NOFOLLOW_FLAGS);
+      let childTreeSha1: Buffer | undefined;
+      try {
+        const held = fstatSync(subFd);
+        if (!held.isDirectory() || held.dev !== st.dev || held.ino !== st.ino) {
+          throw new Error(`directory ${relPosix} changed during tree measurement`);
+        }
+        childTreeSha1 = hashDirectoryTree(
+          subFd,
+          entryFallback,
+          relPosix,
+          roMounts,
+          trackedRoMounts,
+          trackedGitlinks,
+        );
+      } finally {
+        try {
+          closeSync(subFd);
+        } catch {
+          // already closed
+        }
+      }
+      if (childTreeSha1 !== undefined) {
+        entries.push({ name, mode: '40000', isDir: true, sha1Raw: childTreeSha1 });
+      }
+      continue;
+    }
+
+    if (st.isFile()) {
+      const fileFd = openSync(entryViaFd, FILE_OPEN_FLAGS);
+      try {
+        const held = fstatSync(fileFd);
+        if (!held.isFile() || held.dev !== st.dev || held.ino !== st.ino) {
+          throw new Error(`file ${relPosix} changed during tree measurement`);
+        }
+        const sha1Raw = hashRegularFileBlob(fileFd, held.size, relPosix);
+        const mode: '100644' | '100755' = (held.mode & 0o100) !== 0 ? '100755' : '100644';
+        entries.push({ name, mode, isDir: false, sha1Raw });
+      } finally {
+        try {
+          closeSync(fileFd);
+        } catch {
+          // already closed
+        }
+      }
+      continue;
+    }
+
+    throw new Error(`unsupported filesystem entry type during tree measurement: ${relPosix}`);
+  }
+
+  if (relPrefix !== '' && entries.length === 0) {
+    return undefined;
+  }
+
+  entries.sort((a, b) => Buffer.compare(treeEntrySortKey(a), treeEntrySortKey(b)));
+  const body = Buffer.concat(
+    entries.map((entry) => Buffer.concat([Buffer.from(`${entry.mode} ${entry.name}\0`, 'utf8'), entry.sha1Raw])),
+  );
+  return createHash('sha1')
+    .update(`tree ${body.length}\0`, 'utf8')
+    .update(body)
+    .digest();
 }
 
 function measureTreeExcludingRoMounts(
   repo: string,
   roMounts: readonly string[],
   trackedRoMounts: ReadonlySet<string>,
+  trackedGitlinks: ReadonlyMap<string, Buffer>,
 ): string {
-  const scratch = mkdtempSync(path.join(tmpdir(), 'goal-gen-tbx-measure-'));
+  const rootFd = openSync(repo, DIRECTORY_NOFOLLOW_FLAGS);
   try {
-    const objectsRes = runTargetBoundGit(['-C', repo, 'rev-parse', '--path-format=absolute', '--git-path', 'objects'], repo);
-    if (objectsRes.status !== 0) {
-      throw new Error(`rev-parse objects failed: ${objectsRes.stderr.trim()}`);
+    const held = fstatSync(rootFd);
+    if (!held.isDirectory()) {
+      throw new Error(`checkoutPath is not a directory: ${repo}`);
     }
-    const measureEnv: NodeJS.ProcessEnv = buildTargetBoundGitEnv({
-      GIT_OBJECT_DIRECTORY: scratch,
-      GIT_ALTERNATE_OBJECT_DIRECTORIES: objectsRes.stdout.trim(),
-      GIT_INDEX_FILE: path.join(scratch, 'index'),
-    });
-    const addRes = runTargetBoundGit(['-C', repo, 'add', '-A', '--force'], repo, { env: measureEnv });
-    if (addRes.status !== 0) {
-      throw new Error(`git add -A failed during measurement: ${addRes.stderr.trim()}`);
+    const rootTree = hashDirectoryTree(rootFd, repo, '', roMounts, trackedRoMounts, trackedGitlinks);
+    if (rootTree === undefined) {
+      throw new Error('unexpected undefined root tree hash');
     }
-    for (const mount of roMounts) {
-      if (trackedRoMounts.has(mount)) continue;
-      runTargetBoundGit(['-C', repo, 'rm', '-rf', '--cached', '--ignore-unmatch', '-q', '--', mount], repo, {
-        env: measureEnv,
-      });
-    }
-    const writeTreeRes = runTargetBoundGit(['-C', repo, 'write-tree'], repo, { env: measureEnv });
-    if (writeTreeRes.status !== 0) {
-      throw new Error(`write-tree failed during measurement: ${writeTreeRes.stderr.trim()}`);
-    }
-    return writeTreeRes.stdout.trim();
+    return rootTree.toString('hex');
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    try {
+      closeSync(rootFd);
+    } catch {
+      // already closed
+    }
   }
 }
 
@@ -425,6 +677,7 @@ export async function invokeTargetBoundRecorder(
 
 export interface ObserveTargetBoundCheckoutInput {
   readonly checkoutPath: string;
+  readonly engineGitDir?: string;
   readonly baseSha: string;
   readonly candidateCommit: string;
   readonly candidateTree: string;
@@ -530,8 +783,31 @@ export async function observeTargetBoundCheckout(
   const canonRepo = realpathSync(input.targetRepository);
   const canonCheckout = realpathSync(input.checkoutPath);
 
+  let metaGitDir: string;
+  let metaCwd: string;
+  if (input.engineGitDir !== undefined) {
+    const canonEngineGitDir = realpathSync(input.engineGitDir);
+    if (!statSync(canonEngineGitDir).isDirectory()) {
+      throw new Error(`engineGitDir is not a directory: ${canonEngineGitDir}`);
+    }
+    if (isSameOrInside(canonEngineGitDir, canonCheckout)) {
+      throw new Error(`engineGitDir must be outside checkoutPath: ${canonEngineGitDir}`);
+    }
+    metaGitDir = canonEngineGitDir;
+    metaCwd = path.dirname(canonEngineGitDir);
+  } else {
+    metaGitDir = path.join(canonCheckout, '.git');
+    metaCwd = canonCheckout;
+  }
+
   const preRoMountsDigest = computeRoMountsProvenanceDigest(canonRepo, roMounts);
-  const preFaults = collectPreconditionFaultsExcludingRoMounts(canonCheckout, roMounts);
+  const { trackedRoMounts, trackedGitlinks } = readCommitTreeMetadata(
+    metaGitDir,
+    metaCwd,
+    input.candidateCommit,
+    roMounts,
+  );
+  const preFaults = collectPreconditionFaultsExcludingRoMounts(canonCheckout, roMounts, trackedGitlinks);
   if (preFaults.length > 0) {
     return {
       baseRevision: input.baseSha,
@@ -545,7 +821,6 @@ export async function observeTargetBoundCheckout(
     };
   }
 
-  const trackedRoMounts = trackedRoMountsInCommit(canonCheckout, input.candidateCommit, roMounts);
   const mappedRoMounts: SandboxReadOnlyMount[] = roMounts.map((rel) => ({
     source: path.join(canonRepo, rel),
     target: path.join(canonCheckout, rel),
@@ -584,7 +859,7 @@ export async function observeTargetBoundCheckout(
 
     let preCheckTree: string;
     try {
-      preCheckTree = measureTreeExcludingRoMounts(canonCheckout, roMounts, trackedRoMounts);
+      preCheckTree = measureTreeExcludingRoMounts(canonCheckout, roMounts, trackedRoMounts, trackedGitlinks);
     } catch (err) {
       checks.push(
         notRunRow(check, `never-launched: pre-measurement failed: ${err instanceof Error ? err.message : String(err)}`),
@@ -625,11 +900,11 @@ export async function observeTargetBoundCheckout(
 
     let postCheckTree: string | undefined;
     try {
-      postCheckTree = measureTreeExcludingRoMounts(canonCheckout, roMounts, trackedRoMounts);
+      postCheckTree = measureTreeExcludingRoMounts(canonCheckout, roMounts, trackedRoMounts, trackedGitlinks);
     } catch {
       postCheckTree = undefined;
     }
-    const leftover = leftoverMutationReasonExcludingRoMounts(canonCheckout, roMounts);
+    const leftover = leftoverMutationReasonExcludingRoMounts(canonCheckout, roMounts, trackedGitlinks);
 
     const outcome = outcomeFromSandboxResult(check, preCheckTree, postCheckTree, leftover, sandboxResult);
     checks.push(outcome);

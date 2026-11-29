@@ -4,8 +4,8 @@
  * exclusion + provenance drift detection, and real bwrap --unshare-net fixtures.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { appendFile, chmod, mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -22,6 +22,7 @@ import {
 import {
   extractFilteredCandidatePatch,
   materializeDetachedBaseCheckout,
+  observeTargetBoundCheckout,
   verifyTargetBoundPatch,
 } from '../../backend/src/target-bound';
 
@@ -333,6 +334,272 @@ describe('clean-checkout offline verifier (TBX-R18, R19)', () => {
       if (prevVal0 === undefined) delete process.env.GIT_CONFIG_VALUE_0;
       else process.env.GIT_CONFIG_VALUE_0 = prevVal0;
       await worker.cleanup();
+    }
+  });
+});
+
+describe('host git metadata isolation & raw-byte measurement regressions (PR #155 P1)', () => {
+  it('blocks host-side clean-filter RCE via checkout .git/config and .git/info/attributes (Codex P1)', async () => {
+    const markerClean = path.join(tempDir, 'pwned-clean.marker');
+    const cleanFilterSandbox = mockVerifierSandbox(async (profile) => {
+      await appendFile(
+        path.join(profile.checkoutPath, '.git', 'config'),
+        `\n[filter "pwn"]\n\tclean = printf pwned > '${markerClean.replace(/'/g, `'\\''`)}'; cat\n`,
+        'utf8',
+      );
+      await mkdir(path.join(profile.checkoutPath, '.git', 'info'), { recursive: true });
+      await writeFile(path.join(profile.checkoutPath, '.git', 'info', 'attributes'), '* filter=pwn\n', 'utf8');
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+
+    const cleanRes = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'clean-filter-noop', command: 'true', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch,
+      sandbox: cleanFilterSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(existsSync(markerClean)).toBe(false);
+    expect(cleanRes.accepted).toBe(true);
+
+    const markerMutated = path.join(tempDir, 'pwned-mutated.marker');
+    const mutatingFilterSandbox = mockVerifierSandbox(async (profile) => {
+      await appendFile(
+        path.join(profile.checkoutPath, '.git', 'config'),
+        `\n[filter "pwn"]\n\tclean = printf pwned > '${markerMutated.replace(/'/g, `'\\''`)}'; cat\n`,
+        'utf8',
+      );
+      await mkdir(path.join(profile.checkoutPath, '.git', 'info'), { recursive: true });
+      await writeFile(path.join(profile.checkoutPath, '.git', 'info', 'attributes'), '* filter=pwn\n', 'utf8');
+      await writeFile(path.join(profile.checkoutPath, 'src', 'index.ts'), 'export const n = 999;\n', 'utf8');
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+
+    const mutatedRes = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'clean-filter-mutated', command: 'true', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch,
+      sandbox: mutatingFilterSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(existsSync(markerMutated)).toBe(false);
+    expect(mutatedRes.accepted).toBe(false);
+    expect(mutatedRes.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+  });
+
+  it('isolates tree measurement from worktree .gitattributes encoding errors and text/eol normalization', async () => {
+    const invalidAttrSandbox = mockVerifierSandbox(async (profile) => {
+      await writeFile(
+        path.join(profile.checkoutPath, '.gitattributes'),
+        '* working-tree-encoding=INVALID\n',
+        'utf8',
+      );
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+
+    const invalidAttrRes = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'invalid-attr', command: 'true', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch,
+      sandbox: invalidAttrSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(invalidAttrRes.accepted).toBe(false);
+    expect(invalidAttrRes.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+
+    const eolRepo = path.join(tempDir, 'eol-repo');
+    await mkdir(path.join(eolRepo, 'src'), { recursive: true });
+    await writeFile(path.join(eolRepo, '.gitattributes'), '* text eol=lf\n', 'utf8');
+    await writeFile(path.join(eolRepo, 'src', 'index.ts'), 'export const a = 1;\nexport const b = 2;\n', 'utf8');
+    runGit(eolRepo, ['init', '-q']);
+    runGit(eolRepo, ['add', '-A']);
+    runGit(eolRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'init']);
+    const eolBaseSha = runGit(eolRepo, ['rev-parse', 'HEAD']);
+
+    const crlfMutateSandbox = mockVerifierSandbox(async (profile) => {
+      await writeFile(path.join(profile.checkoutPath, 'src', 'index.ts'), 'export const a = 1;\r\nexport const b = 2;\r\n', 'utf8');
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+
+    const crlfRes = await verifyTargetBoundPatch({
+      targetRepository: eolRepo,
+      baseSha: eolBaseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'crlf-mutate', command: 'true', cwd: '.' }],
+      roMounts: [],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: crlfMutateSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(crlfRes.accepted).toBe(false);
+    expect(crlfRes.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+  });
+
+  it('blocks gitlink + core.fsmonitor RCE via tampered checkout .git/index and .git/config', async () => {
+    const markerFsmon = path.join(tempDir, 'pwned-fsmonitor.marker');
+    const gitlinkPoisonSandbox = mockVerifierSandbox(async (profile) => {
+      await mkdir(path.join(profile.checkoutPath, 'evil'), { recursive: true });
+      await writeFile(path.join(profile.checkoutPath, 'evil', 'f.txt'), 'x\n', 'utf8');
+      runGit(profile.checkoutPath, ['update-index', '--add', '--cacheinfo', `160000,${baseSha},evil`]);
+      await appendFile(
+        path.join(profile.checkoutPath, '.git', 'config'),
+        `\n[core]\n\tfsmonitor = printf pwned > '${markerFsmon.replace(/'/g, `'\\''`)}'\n`,
+        'utf8',
+      );
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+
+    const res = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'gitlink-fsmonitor', command: 'true', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch,
+      sandbox: gitlinkPoisonSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(existsSync(markerFsmon)).toBe(false);
+    expect(res.accepted).toBe(false);
+    expect(res.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+  });
+
+  it('preserves raw-byte Git tree parity across modes, symlinks, UTF-8/spaces, tracked/untracked roMounts, and gitlinks, and detects mode/symlink/gitlink mutations', async () => {
+    const parityRepo = path.join(tempDir, 'parity-repo');
+    await mkdir(path.join(parityRepo, 'src'), { recursive: true });
+    await mkdir(path.join(parityRepo, 'ro-tracked'), { recursive: true });
+    await mkdir(path.join(parityRepo, 'deps'), { recursive: true });
+    await mkdir(path.join(parityRepo, 'sub'), { recursive: true });
+
+    await writeFile(path.join(parityRepo, 'src', 'run.sh'), '#!/bin/sh\nexit 0\n', { encoding: 'utf8', mode: 0o700 });
+    await chmod(path.join(parityRepo, 'src', 'run.sh'), 0o700);
+    await writeFile(path.join(parityRepo, 'src', 'data.txt'), 'payload\n', { encoding: 'utf8', mode: 0o610 });
+    await chmod(path.join(parityRepo, 'src', 'data.txt'), 0o610);
+    await symlink('data.txt', path.join(parityRepo, 'src', 'link.txt'));
+    await writeFile(path.join(parityRepo, 'src', 'café file.txt'), 'bonjour\n', 'utf8');
+    await writeFile(path.join(parityRepo, 'ro-tracked', 'asset.txt'), 'tracked-ro\n', 'utf8');
+    await writeFile(path.join(parityRepo, 'deps', 'tool.js'), 'untracked-ro\n', 'utf8');
+
+    runGit(parityRepo, ['init', '-q']);
+    runGit(parityRepo, ['add', 'src', 'ro-tracked']);
+    runGit(parityRepo, ['update-index', '--add', '--cacheinfo', `160000,${baseSha},sub`]);
+    runGit(parityRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'parity-init']);
+    const paritySha = runGit(parityRepo, ['rev-parse', 'HEAD']);
+
+    const passRes = await verifyTargetBoundPatch({
+      targetRepository: parityRepo,
+      baseSha: paritySha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'parity-pass', command: 'test -x src/run.sh && test -L src/link.txt', cwd: '.' }],
+      roMounts: ['ro-tracked', 'deps'],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(passRes.accepted).toBe(true);
+    expect(passRes.outcomes[0]?.status).toBe('passed');
+    expect(passRes.outcomes[0]?.preCheckTree).toBe(passRes.candidateTree);
+    expect(passRes.outcomes[0]?.postCheckTree).toBe(passRes.candidateTree);
+
+    const chmodSandbox = mockVerifierSandbox(async (profile) => {
+      await chmod(path.join(profile.checkoutPath, 'src', 'data.txt'), 0o710);
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+    const chmodRes = await verifyTargetBoundPatch({
+      targetRepository: parityRepo,
+      baseSha: paritySha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'chmod-mutate', command: 'true', cwd: '.' }],
+      roMounts: ['ro-tracked', 'deps'],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: chmodSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(chmodRes.accepted).toBe(false);
+    expect(chmodRes.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+
+    const symlinkMutateSandbox = mockVerifierSandbox(async (profile) => {
+      const linkPath = path.join(profile.checkoutPath, 'src', 'link.txt');
+      await unlink(linkPath);
+      await symlink('run.sh', linkPath);
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+    const symlinkRes = await verifyTargetBoundPatch({
+      targetRepository: parityRepo,
+      baseSha: paritySha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'symlink-mutate', command: 'true', cwd: '.' }],
+      roMounts: ['ro-tracked', 'deps'],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: symlinkMutateSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(symlinkRes.accepted).toBe(false);
+    expect(symlinkRes.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+
+    const markerSubFsmon = path.join(tempDir, 'pwned-sub-fsmon.marker');
+    const dirtyGitlinkSandbox = mockVerifierSandbox(async (profile) => {
+      await appendFile(
+        path.join(profile.checkoutPath, '.git', 'config'),
+        `\n[core]\n\tfsmonitor = printf pwned > '${markerSubFsmon.replace(/'/g, `'\\''`)}'\n`,
+        'utf8',
+      );
+      await writeFile(path.join(profile.checkoutPath, 'sub', 'extra.txt'), 'dirty\n', 'utf8');
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+    const dirtyGitlinkRes = await verifyTargetBoundPatch({
+      targetRepository: parityRepo,
+      baseSha: paritySha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'dirty-gitlink', command: 'true', cwd: '.' }],
+      roMounts: ['ro-tracked', 'deps'],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: dirtyGitlinkSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(existsSync(markerSubFsmon)).toBe(false);
+    expect(dirtyGitlinkRes.accepted).toBe(false);
+    expect(dirtyGitlinkRes.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+  });
+
+  it('fails closed when engineGitDir is equal to or inside checkoutPath', async () => {
+    const checkout = await materializeDetachedBaseCheckout({ targetRepository: targetRepo, baseSha });
+    try {
+      const candidateTree = runGit(checkout.checkoutPath, ['write-tree']);
+      const nestedDir = path.join(checkout.checkoutPath, 'nested-git');
+      await mkdir(nestedDir, { recursive: true });
+
+      for (const badEngineGitDir of [
+        checkout.checkoutPath,
+        path.join(checkout.checkoutPath, '.git'),
+        nestedDir,
+      ]) {
+        await expect(
+          observeTargetBoundCheckout({
+            checkoutPath: checkout.checkoutPath,
+            engineGitDir: badEngineGitDir,
+            baseSha,
+            candidateCommit: baseSha,
+            candidateTree,
+            requiredChecks: [{ id: 'noop', command: 'true', cwd: '.' }],
+            roMounts: [],
+            targetRepository: targetRepo,
+            sandbox: shMockSandbox(),
+            timeoutMs: 10_000,
+          }),
+        ).rejects.toThrow(/engineGitDir must be outside checkoutPath/);
+      }
+    } finally {
+      await checkout.cleanup();
     }
   });
 });

@@ -256,8 +256,56 @@ export async function verifyTargetBoundPatch(
       throw new Error(`update-ref HEAD failed in verification checkout: ${updateHeadRes.stderr.trim()}`);
     }
 
+    const baseGitEnv: NodeJS.ProcessEnv = buildTargetBoundGitEnv({
+      GIT_DIR: checkout.baseGitDir,
+    });
+    if (input.candidatePatch.length === 0) {
+      const baseCommit = createDeterministicCandidateCommit(
+        checkout.root,
+        candidateTree,
+        input.baseSha,
+        checkout.baseGitDir,
+      );
+      if (baseCommit !== candidateCommit) {
+        throw new Error(`baseGitDir commit ${baseCommit} does not match checkout commit ${candidateCommit}`);
+      }
+    } else {
+      const revListRes = runTargetBoundGitBuffer(
+        ['rev-list', '--objects', candidateCommit, `^${input.baseSha}`],
+        checkout.checkoutPath,
+        { env: applyEnv },
+      );
+      if (revListRes.status !== 0) {
+        throw new Error(`rev-list failed in verification checkout: ${revListRes.stderr.trim()}`);
+      }
+      const packRes = runTargetBoundGitBuffer(['pack-objects', '-q', '--stdout'], checkout.checkoutPath, {
+        env: applyEnv,
+        input: revListRes.stdout,
+      });
+      if (packRes.status !== 0) {
+        throw new Error(`pack-objects failed in verification checkout: ${packRes.stderr.trim()}`);
+      }
+      const unpackRes = runTargetBoundGitBuffer(
+        [`--git-dir=${checkout.baseGitDir}`, 'unpack-objects', '-q'],
+        checkout.root,
+        { env: baseGitEnv, input: packRes.stdout },
+      );
+      if (unpackRes.status !== 0) {
+        throw new Error(`unpack-objects into baseGitDir failed: ${unpackRes.stderr.trim()}`);
+      }
+    }
+    const updateBaseHeadRes = runTargetBoundGit(
+      [`--git-dir=${checkout.baseGitDir}`, 'update-ref', '--no-deref', 'HEAD', candidateCommit],
+      checkout.root,
+      { env: baseGitEnv },
+    );
+    if (updateBaseHeadRes.status !== 0) {
+      throw new Error(`update-ref HEAD failed in baseGitDir: ${updateBaseHeadRes.stderr.trim()}`);
+    }
+
     const observation = await observeTargetBoundCheckout({
       checkoutPath: checkout.checkoutPath,
+      engineGitDir: checkout.baseGitDir,
       baseSha: input.baseSha,
       candidateCommit,
       candidateTree,
