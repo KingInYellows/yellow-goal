@@ -31,12 +31,24 @@ export const INHERITED_GIT_ENV_VARS = [
   'GIT_COMMON_DIR',
   'GIT_GRAFT_FILE',
   'GIT_SHALLOW_FILE',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_QUARANTINE_PATH',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
 ] as const;
 
 export function buildTargetBoundGitEnv(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of INHERITED_GIT_ENV_VARS) {
     delete env[key];
+  }
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_CONFIG_KEY_') || key.startsWith('GIT_CONFIG_VALUE_')) {
+      delete env[key];
+    }
   }
   const base: NodeJS.ProcessEnv = {
     ...env,

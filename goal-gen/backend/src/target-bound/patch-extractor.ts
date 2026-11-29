@@ -268,9 +268,11 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
       throw new Error(`read-tree ${input.baseSha} failed: ${readTreeRes.stderr.trim()}`);
     }
 
-    const lsTreeRes = runTargetBoundGit(['ls-tree', '-r', '-z', '--name-only', input.baseSha], canonCheckout, {
-      env: extractEnv,
-    });
+    const lsTreeRes = runTargetBoundGit(
+      ['-c', 'core.quotePath=false', 'ls-tree', '-r', '-z', '--name-only', input.baseSha],
+      canonCheckout,
+      { env: extractEnv },
+    );
     if (lsTreeRes.status !== 0) {
       throw new Error(`ls-tree ${input.baseSha} failed: ${lsTreeRes.stderr.trim()}`);
     }
@@ -287,7 +289,18 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
     }
 
     const statusRes = runTargetBoundGit(
-      ['-c', 'core.excludesFile=/dev/null', 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--ignored=traditional'],
+      [
+        '-c',
+        'core.quotePath=false',
+        '-c',
+        'core.excludesFile=/dev/null',
+        'status',
+        '--porcelain',
+        '-z',
+        '--no-renames',
+        '--untracked-files=all',
+        '--ignored=traditional',
+      ],
       canonCheckout,
       { env: extractEnv },
     );
@@ -507,7 +520,21 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
     const candidateTree = treeRes.stdout.trim();
 
     const diffRes = runTargetBoundGitBuffer(
-      ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', input.baseSha],
+      [
+        '-c',
+        'diff.noprefix=false',
+        '-c',
+        'diff.mnemonicPrefix=false',
+        '-c',
+        'core.quotePath=false',
+        'diff',
+        '--cached',
+        '--binary',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-renames',
+        input.baseSha,
+      ],
       canonCheckout,
       { env: extractEnv },
     );
@@ -523,7 +550,7 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
     }
 
     const changedRes = runTargetBoundGit(
-      ['diff', '--cached', '--name-only', '-z', input.baseSha],
+      ['-c', 'core.quotePath=false', 'diff', '--cached', '--name-only', '--no-renames', '-z', input.baseSha],
       canonCheckout,
       { env: extractEnv },
     );
@@ -552,16 +579,58 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
   }
 }
 
+const GIT_SINGLE_CHAR_ESCAPES: Readonly<Record<string, number>> = {
+  a: 0x07,
+  b: 0x08,
+  f: 0x0c,
+  n: 0x0a,
+  r: 0x0d,
+  t: 0x09,
+  v: 0x0b,
+  '\\': 0x5c,
+  '"': 0x22,
+};
+
 function unquoteGitHeaderPath(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      return JSON.parse(trimmed) as string;
-    } catch {
-      return trimmed.slice(1, -1);
-    }
+  if (!trimmed.startsWith('"') || !trimmed.endsWith('"') || trimmed.length < 2) {
+    return trimmed;
   }
-  return trimmed;
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i]!;
+    if (ch === '\\' && i + 1 < inner.length) {
+      const octal = /^[0-7]{3}/.exec(inner.slice(i + 1, i + 4));
+      if (octal !== null) {
+        bytes.push(Number.parseInt(octal[0]!, 8));
+        i += 4;
+        continue;
+      }
+      const next = inner[i + 1]!;
+      const mapped = GIT_SINGLE_CHAR_ESCAPES[next];
+      if (mapped !== undefined) {
+        bytes.push(mapped);
+        i += 2;
+        continue;
+      }
+      const cp = inner.codePointAt(i + 1)!;
+      const escapedChar = String.fromCodePoint(cp);
+      for (const b of Buffer.from(escapedChar, 'utf8')) {
+        bytes.push(b);
+      }
+      i += 1 + escapedChar.length;
+      continue;
+    }
+    const cp = inner.codePointAt(i)!;
+    const rawChar = String.fromCodePoint(cp);
+    for (const b of Buffer.from(rawChar, 'utf8')) {
+      bytes.push(b);
+    }
+    i += rawChar.length;
+  }
+  return Buffer.from(bytes).toString('utf8');
 }
 
 function stripDiffPrefix(raw: string): string | null {
@@ -573,7 +642,10 @@ function stripDiffPrefix(raw: string): string | null {
   return unquoted;
 }
 
-function parseDiffGitHeader(rest: string): { left: string; right: string } | null {
+function parseDiffGitHeader(
+  rest: string,
+  hints?: { readonly leftHint?: string; readonly rightHint?: string },
+): { left: string; right: string } | null {
   const quotedBoth = /^"a\/((?:[^"\\]|\\.)*)"\s+"b\/((?:[^"\\]|\\.)*)"$/.exec(rest);
   if (quotedBoth !== null) {
     return {
@@ -597,6 +669,17 @@ function parseDiffGitHeader(rest: string): { left: string; right: string } | nul
   }
   if (!rest.startsWith('a/')) return null;
 
+  if (rest.length >= 5 && rest.length % 2 === 1) {
+    const mid = (rest.length - 1) / 2;
+    if (rest[mid] === ' ' && rest.slice(mid + 1, mid + 3) === 'b/') {
+      const left = rest.slice(2, mid);
+      const right = rest.slice(mid + 3);
+      if (left === right) {
+        return { left, right };
+      }
+    }
+  }
+
   const splitIndices: number[] = [];
   let searchFrom = 2;
   while (searchFrom < rest.length) {
@@ -609,11 +692,36 @@ function parseDiffGitHeader(rest: string): { left: string; right: string } | nul
   }
   if (splitIndices.length === 0) return null;
 
+  if (hints?.leftHint !== undefined && hints?.rightHint !== undefined) {
+    for (const idx of splitIndices) {
+      const left = rest.slice(2, idx);
+      const right = rest.slice(idx + 3);
+      if (left === hints.leftHint && right === hints.rightHint) {
+        return { left, right };
+      }
+    }
+  }
   for (const idx of splitIndices) {
     const left = rest.slice(2, idx);
     const right = rest.slice(idx + 3);
     if (left === right) {
       return { left, right };
+    }
+  }
+  if (hints?.leftHint !== undefined) {
+    for (const idx of splitIndices) {
+      const left = rest.slice(2, idx);
+      if (left === hints.leftHint) {
+        return { left, right: rest.slice(idx + 3) };
+      }
+    }
+  }
+  if (hints?.rightHint !== undefined) {
+    for (const idx of splitIndices) {
+      const right = rest.slice(idx + 3);
+      if (right === hints.rightHint) {
+        return { left: rest.slice(2, idx), right };
+      }
     }
   }
   const chosen = splitIndices[splitIndices.length - 1]!;
@@ -634,7 +742,70 @@ export function assertPatchTouchesOnlyAllowedPaths(patch: Buffer, allowedPaths: 
   const text = patch.toString('utf8');
   const touched = new Set<string>();
 
+  type DiffParserState = 'header' | 'hunk' | 'binary';
+  let state: DiffParserState = 'header';
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  let inBinaryBlock = false;
+  let pendingDiffGit: { line: string; rest: string; leftHint?: string; rightHint?: string } | null = null;
+
+  const flushPendingDiffGit = (): void => {
+    if (pendingDiffGit === null) return;
+    const parsedHeader = parseDiffGitHeader(pendingDiffGit.rest, {
+      ...(pendingDiffGit.leftHint !== undefined ? { leftHint: pendingDiffGit.leftHint } : {}),
+      ...(pendingDiffGit.rightHint !== undefined ? { rightHint: pendingDiffGit.rightHint } : {}),
+    });
+    if (parsedHeader === null) {
+      throw new ObservedFixtureError(
+        'BUNDLE_INVALID',
+        `candidate.patch has unparseable diff --git header: ${pendingDiffGit.line}`,
+      );
+    }
+    touched.add(parsedHeader.left);
+    touched.add(parsedHeader.right);
+    pendingDiffGit = null;
+  };
+
   for (const line of text.split('\n')) {
+    if (state === 'binary') {
+      if (inBinaryBlock) {
+        if (line === '') {
+          inBinaryBlock = false;
+        }
+        continue;
+      }
+      if (line === '') {
+        continue;
+      }
+      if (/^(?:literal|delta) \d+$/.test(line)) {
+        inBinaryBlock = true;
+        continue;
+      }
+      state = 'header';
+    }
+
+    if (state === 'hunk') {
+      if (line.startsWith(' ')) {
+        oldRemaining -= 1;
+        newRemaining -= 1;
+      } else if (line.startsWith('-')) {
+        oldRemaining -= 1;
+      } else if (line.startsWith('+')) {
+        newRemaining -= 1;
+      } else if (line.startsWith('\\')) {
+        // "\ No newline at end of file" does not alter line counts
+      } else {
+        throw new ObservedFixtureError('BUNDLE_INVALID', `candidate.patch contains malformed hunk line: ${line}`);
+      }
+      if (oldRemaining < 0 || newRemaining < 0) {
+        throw new ObservedFixtureError('BUNDLE_INVALID', 'candidate.patch contains hunk exceeding declared line counts');
+      }
+      if (oldRemaining === 0 && newRemaining === 0) {
+        state = 'header';
+      }
+      continue;
+    }
+
     if (/^(?:new file mode|old mode|new mode|deleted file mode) (?:120000|160000)\b/.test(line)) {
       throw new ObservedFixtureError('BUNDLE_INVALID', `candidate.patch contains forbidden symlink/gitlink mode: ${line}`);
     }
@@ -642,26 +813,67 @@ export function assertPatchTouchesOnlyAllowedPaths(patch: Buffer, allowedPaths: 
       throw new ObservedFixtureError('BUNDLE_INVALID', `candidate.patch contains forbidden symlink/gitlink mode: ${line}`);
     }
     if (line.startsWith('diff --git ')) {
-      const rest = line.slice('diff --git '.length);
-      const parsedHeader = parseDiffGitHeader(rest);
-      if (parsedHeader === null) {
-        throw new ObservedFixtureError('BUNDLE_INVALID', `candidate.patch has unparseable diff --git header: ${line}`);
-      }
-      touched.add(parsedHeader.left);
-      touched.add(parsedHeader.right);
-    } else if (line.startsWith('--- ') || line.startsWith('+++ ')) {
+      flushPendingDiffGit();
+      pendingDiffGit = { line, rest: line.slice('diff --git '.length) };
+    } else if (line.startsWith('--- ')) {
       const p = stripDiffPrefix(line.slice(4));
-      if (p !== null) touched.add(p);
-    } else if (line.startsWith('rename from ') || line.startsWith('rename to ')) {
-      touched.add(unquoteGitHeaderPath(line.slice(line.startsWith('rename from ') ? 12 : 10)));
-    } else if (line.startsWith('copy from ') || line.startsWith('copy to ')) {
-      touched.add(unquoteGitHeaderPath(line.slice(line.startsWith('copy from ') ? 10 : 8)));
+      if (p !== null) {
+        touched.add(p);
+        if (pendingDiffGit !== null && pendingDiffGit.leftHint === undefined) {
+          pendingDiffGit.leftHint = p;
+        }
+      }
+    } else if (line.startsWith('+++ ')) {
+      const p = stripDiffPrefix(line.slice(4));
+      if (p !== null) {
+        touched.add(p);
+        if (pendingDiffGit !== null && pendingDiffGit.rightHint === undefined) {
+          pendingDiffGit.rightHint = p;
+        }
+      }
+    } else if (line.startsWith('rename from ')) {
+      const p = unquoteGitHeaderPath(line.slice(12));
+      touched.add(p);
+      if (pendingDiffGit !== null) pendingDiffGit.leftHint = p;
+    } else if (line.startsWith('rename to ')) {
+      const p = unquoteGitHeaderPath(line.slice(10));
+      touched.add(p);
+      if (pendingDiffGit !== null) pendingDiffGit.rightHint = p;
+    } else if (line.startsWith('copy from ')) {
+      const p = unquoteGitHeaderPath(line.slice(10));
+      touched.add(p);
+      if (pendingDiffGit !== null) pendingDiffGit.leftHint = p;
+    } else if (line.startsWith('copy to ')) {
+      const p = unquoteGitHeaderPath(line.slice(8));
+      touched.add(p);
+      if (pendingDiffGit !== null) pendingDiffGit.rightHint = p;
+    } else if (line === 'GIT binary patch') {
+      flushPendingDiffGit();
+      state = 'binary';
+      inBinaryBlock = false;
+    } else {
+      const hunkMatch = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (hunkMatch !== null) {
+        flushPendingDiffGit();
+        oldRemaining = hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1;
+        newRemaining = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
+        if (oldRemaining > 0 || newRemaining > 0) {
+          state = 'hunk';
+        }
+      }
     }
   }
 
+  if (state === 'hunk') {
+    throw new ObservedFixtureError('BUNDLE_INVALID', 'candidate.patch contains truncated diff hunk');
+  }
+  flushPendingDiffGit();
+
   const probeDir = mkdtempSync(path.join(tmpdir(), 'goal-gen-patch-check-'));
   try {
-    const numstat = runTargetBoundGitBuffer(['apply', '--numstat', '-z'], probeDir, { input: patch });
+    const numstat = runTargetBoundGitBuffer(['-c', 'core.quotePath=false', 'apply', '--numstat', '-z'], probeDir, {
+      input: patch,
+    });
     if (numstat.status !== 0) {
       throw new ObservedFixtureError(
         'BUNDLE_INVALID',

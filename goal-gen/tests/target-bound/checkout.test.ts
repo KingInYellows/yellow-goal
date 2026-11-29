@@ -69,6 +69,11 @@ afterEach(async () => {
   for (const key of INHERITED_GIT_ENV_VARS) {
     delete process.env[key];
   }
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('GIT_CONFIG_KEY_') || key.startsWith('GIT_CONFIG_VALUE_')) {
+      delete process.env[key];
+    }
+  }
   await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -118,11 +123,22 @@ describe('target-bound checkout & SourceCanary (TBX-R14, R15)', () => {
     process.env.GIT_COMMON_DIR = path.join(decoyRepo, '.git');
     process.env.GIT_OBJECT_DIRECTORY = path.join(decoyRepo, '.git', 'objects');
     process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(decoyRepo, '.git', 'objects');
+    process.env.GIT_CONFIG_PARAMETERS = "'diff.noprefix=true'";
+    process.env.GIT_CONFIG_COUNT = '1';
+    process.env.GIT_CONFIG_KEY_0 = 'diff.noprefix';
+    process.env.GIT_CONFIG_VALUE_0 = 'true';
+    process.env.GIT_CONFIG = path.join(decoyRepo, '.git', 'config');
+    process.env.GIT_EXTERNAL_DIFF = '/bin/false';
+    process.env.GIT_QUARANTINE_PATH = decoyRepo;
+    process.env.GIT_NAMESPACE = 'evil';
+    process.env.GIT_PREFIX = 'sub/';
 
     const scrubbed = buildTargetBoundGitEnv();
     for (const key of INHERITED_GIT_ENV_VARS) {
       expect(key in scrubbed).toBe(false);
     }
+    expect('GIT_CONFIG_KEY_0' in scrubbed).toBe(false);
+    expect('GIT_CONFIG_VALUE_0' in scrubbed).toBe(false);
 
     const identity = resolveTargetRepoIdentity(targetRepo);
     expect(identity.repoPath).toBe(targetRepo);

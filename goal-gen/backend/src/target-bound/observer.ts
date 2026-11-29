@@ -163,7 +163,7 @@ function findEscapingSymlinksExcludingRoMounts(repo: string, roMounts: readonly 
 }
 
 function listGitlinks(repo: string): string[] {
-  const res = runTargetBoundGit(['-C', repo, 'ls-files', '-s'], repo);
+  const res = runTargetBoundGit(['-C', repo, '-c', 'core.quotePath=false', 'ls-files', '-s'], repo);
   if (res.status !== 0) return [];
   return res.stdout
     .split('\n')

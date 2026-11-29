@@ -77,11 +77,16 @@ function globToRegExp(pattern: string): RegExp {
     const ch = pattern[i]!;
     if (ch === '*') {
       if (pattern[i + 1] === '*') {
-        if (pattern[i + 2] === '/') {
+        const atSegStart = i === 0 || pattern[i - 1] === '/';
+        const nextChar = pattern[i + 2];
+        if (atSegStart && nextChar === '/') {
           regex += '(?:.+/)?';
           i += 3;
-        } else {
+        } else if (atSegStart && nextChar === undefined) {
           regex += '.*';
+          i += 2;
+        } else {
+          regex += '[^/]*';
           i += 2;
         }
       } else {
@@ -474,11 +479,6 @@ function couldDirSegmentsMatchPatternPrefix(dirSegments: readonly string[], patt
     let result = false;
     if (pat === '**') {
       result = canExtend(di, pi + 1) || canExtend(di + 1, pi);
-    } else if (pat.endsWith('**') && pi < patSegments.length - 1) {
-      const prefixPat = pat.slice(0, -2) + '*';
-      if (globToRegExp(prefixPat).test(dirSegments[di]!)) {
-        result = canExtend(di + 1, pi + 1) || canExtend(di + 1, pi);
-      }
     } else if (globToRegExp(pat).test(dirSegments[di]!)) {
       result = canExtend(di + 1, pi + 1);
     }

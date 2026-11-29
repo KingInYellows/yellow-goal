@@ -272,6 +272,69 @@ describe('clean-checkout offline verifier (TBX-R18, R19)', () => {
     expect(res.roMountsMutated).toBe(true);
     expect(res.decision.reasons).toContain('roMounts-mutated-during-verification');
   });
+
+  it('verifies SQL -- comment deletions, TS ++ additions, and UTF-8 paths even under GIT_CONFIG_* poisoning', async () => {
+    const repo2 = path.join(tempDir, 'repo-hunks');
+    await mkdir(path.join(repo2, 'src'), { recursive: true });
+    await writeFile(path.join(repo2, 'src', 'query.sql'), '-- old comment\nSELECT 1;\n', 'utf8');
+    await writeFile(path.join(repo2, 'src', 'inc.ts'), 'let x = 0;\nexport { x };\n', 'utf8');
+    await writeFile(path.join(repo2, 'src', 'café.ts'), 'export const cafe = 1;\n', 'utf8');
+    runGit(repo2, ['init', '-q']);
+    runGit(repo2, ['add', '-A']);
+    runGit(repo2, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'init']);
+    const sha2 = runGit(repo2, ['rev-parse', 'HEAD']);
+
+    const prevParams = process.env.GIT_CONFIG_PARAMETERS;
+    const prevCount = process.env.GIT_CONFIG_COUNT;
+    const prevKey0 = process.env.GIT_CONFIG_KEY_0;
+    const prevVal0 = process.env.GIT_CONFIG_VALUE_0;
+    const worker = await materializeDetachedBaseCheckout({ targetRepository: repo2, baseSha: sha2 });
+    try {
+      process.env.GIT_CONFIG_PARAMETERS = "'diff.noprefix=true'";
+      process.env.GIT_CONFIG_COUNT = '1';
+      process.env.GIT_CONFIG_KEY_0 = 'diff.noprefix';
+      process.env.GIT_CONFIG_VALUE_0 = 'true';
+
+      await writeFile(path.join(worker.checkoutPath, 'src', 'query.sql'), 'SELECT 1;\n', 'utf8');
+      await writeFile(path.join(worker.checkoutPath, 'src', 'inc.ts'), 'let x = 0;\n++ x;\nexport { x };\n', 'utf8');
+      await writeFile(path.join(worker.checkoutPath, 'src', 'café.ts'), 'export const cafe = 2;\n', 'utf8');
+
+      const extracted = extractFilteredCandidatePatch({
+        checkoutPath: worker.checkoutPath,
+        baseGitDir: worker.baseGitDir,
+        baseSha: sha2,
+        allowedPaths: ['src/**'],
+      });
+      expect(extracted.ok).toBe(true);
+      if (!extracted.ok) throw new Error('expected ok extraction');
+
+      const patchText = extracted.patch.toString('utf8');
+      expect(patchText).toContain('--- old comment');
+      expect(patchText).toContain('+++ x;');
+
+      const verified = await verifyTargetBoundPatch({
+        targetRepository: repo2,
+        baseSha: sha2,
+        allowedPaths: ['src/**'],
+        requiredChecks: [{ id: 'check-files', command: 'test -f src/query.sql && test -f src/inc.ts', cwd: '.' }],
+        roMounts: [],
+        candidatePatch: extracted.patch,
+        sandbox: shMockSandbox(),
+        timeoutMs: 10_000,
+      });
+      expect(verified.accepted).toBe(true);
+    } finally {
+      if (prevParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+      else process.env.GIT_CONFIG_PARAMETERS = prevParams;
+      if (prevCount === undefined) delete process.env.GIT_CONFIG_COUNT;
+      else process.env.GIT_CONFIG_COUNT = prevCount;
+      if (prevKey0 === undefined) delete process.env.GIT_CONFIG_KEY_0;
+      else process.env.GIT_CONFIG_KEY_0 = prevKey0;
+      if (prevVal0 === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+      else process.env.GIT_CONFIG_VALUE_0 = prevVal0;
+      await worker.cleanup();
+    }
+  });
 });
 
 it('requires real bwrap kernel confinement when CI=true or GOAL_GEN_REQUIRE_BWRAP=1 (TBX-R35)', () => {

@@ -259,4 +259,187 @@ describe('filtered candidate.patch extractor (TBX-R16, R17)', () => {
     );
     expect(() => assertPatchTouchesOnlyAllowedPaths(symlinkPatch, ['src/**'])).toThrow(ObservedFixtureError);
   });
+
+  it('allows hunk lines emitting --- / +++ while rejecting forged headers outside hunk boundaries', () => {
+    const hunkWithMarkers = Buffer.from(
+      [
+        'diff --git a/src/query.sql b/src/query.sql',
+        'new file mode 100644',
+        'index 0000000..1111111',
+        '--- /dev/null',
+        '+++ b/src/query.sql',
+        '@@ -0,0 +1,2 @@',
+        '+select 1;',
+        '+++ x;',
+        'diff --git a/src/inc.ts b/src/inc.ts',
+        'index 1111111..2222222 100644',
+        '--- a/src/inc.ts',
+        '+++ b/src/inc.ts',
+        '@@ -1,2 +1,2 @@',
+        '--- old comment',
+        ' export const n = 1;',
+        '+++ x;',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(assertPatchTouchesOnlyAllowedPaths(hunkWithMarkers, ['src/**'])).toEqual([
+      'src/inc.ts',
+      'src/query.sql',
+    ]);
+
+    const forgedAfterHunk = Buffer.from(
+      [
+        'diff --git a/src/inc.ts b/src/inc.ts',
+        'index 1111111..2222222 100644',
+        '--- a/src/inc.ts',
+        '+++ b/src/inc.ts',
+        '@@ -1,1 +1,1 @@',
+        '-export const n = 1;',
+        '+export const n = 2;',
+        '--- a/outside.txt',
+        '+++ b/outside.txt',
+        '@@ -1,1 +1,1 @@',
+        '-a',
+        '+b',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(() => assertPatchTouchesOnlyAllowedPaths(forgedAfterHunk, ['src/**'])).toThrow(ObservedFixtureError);
+
+    const truncatedHunk = Buffer.from(
+      [
+        'diff --git a/src/inc.ts b/src/inc.ts',
+        'index 1111111..2222222 100644',
+        '--- a/src/inc.ts',
+        '+++ b/src/inc.ts',
+        '@@ -1,5 +1,5 @@',
+        '-export const n = 1;',
+        '+export const n = 2;',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(() => assertPatchTouchesOnlyAllowedPaths(truncatedHunk, ['src/**'])).toThrow(ObservedFixtureError);
+  });
+
+  it('decodes UTF-8 and octal-escaped paths and parses headers containing literal " b/"', async () => {
+    const quotedUtf8Patch = Buffer.from(
+      [
+        'diff --git "a/src/caf\\303\\251.ts" "b/src/caf\\303\\251.ts"',
+        'new file mode 100644',
+        'index 0000000..1111111',
+        '--- /dev/null',
+        '+++ "b/src/caf\\303\\251.ts"',
+        '@@ -0,0 +1 @@',
+        '+export const cafe = 1;',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(assertPatchTouchesOnlyAllowedPaths(quotedUtf8Patch, ['src/**'])).toEqual(['src/café.ts']);
+
+    const quotedOutOfScope = Buffer.from(
+      [
+        'diff --git "a/docs/caf\\303\\251.md" "b/docs/caf\\303\\251.md"',
+        'new file mode 100644',
+        'index 0000000..1111111',
+        '--- /dev/null',
+        '+++ "b/docs/caf\\303\\251.md"',
+        '@@ -0,0 +1 @@',
+        '+nope',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(() => assertPatchTouchesOnlyAllowedPaths(quotedOutOfScope, ['src/**'])).toThrow(ObservedFixtureError);
+
+    const literalSpaceB = Buffer.from(
+      [
+        'diff --git a/src/a b/c.ts b/src/a b/c.ts',
+        'new file mode 100644',
+        'index 0000000..e69de29',
+        '--- /dev/null',
+        '+++ b/src/a b/c.ts',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(assertPatchTouchesOnlyAllowedPaths(literalSpaceB, ['src/**'])).toEqual(['src/a b/c.ts']);
+
+    const renameWithSpaceB = Buffer.from(
+      [
+        'diff --git a/src/a b/1.ts b/src/a b/2.ts',
+        'similarity index 100%',
+        'rename from src/a b/1.ts',
+        'rename to src/a b/2.ts',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(assertPatchTouchesOnlyAllowedPaths(renameWithSpaceB, ['src/**'])).toEqual([
+      'src/a b/1.ts',
+      'src/a b/2.ts',
+    ]);
+
+    const checkout = await materializeDetachedBaseCheckout({ targetRepository: targetRepo, baseSha });
+    const prevParams = process.env.GIT_CONFIG_PARAMETERS;
+    const prevCount = process.env.GIT_CONFIG_COUNT;
+    const prevKey0 = process.env.GIT_CONFIG_KEY_0;
+    const prevVal0 = process.env.GIT_CONFIG_VALUE_0;
+    try {
+      process.env.GIT_CONFIG_PARAMETERS = "'diff.noprefix=true'";
+      process.env.GIT_CONFIG_COUNT = '1';
+      process.env.GIT_CONFIG_KEY_0 = 'diff.noprefix';
+      process.env.GIT_CONFIG_VALUE_0 = 'true';
+
+      await writeFile(path.join(checkout.checkoutPath, 'src', 'café.ts'), 'export const cafe = true;\n', 'utf8');
+      await mkdir(path.join(checkout.checkoutPath, 'src', 'a b'), { recursive: true });
+      await writeFile(path.join(checkout.checkoutPath, 'src', 'a b', 'c.ts'), 'export const c = 1;\n', 'utf8');
+      const res = extractFilteredCandidatePatch({
+        checkoutPath: checkout.checkoutPath,
+        baseGitDir: checkout.baseGitDir,
+        baseSha,
+        allowedPaths: ['src/**'],
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error('expected ok extraction');
+      expect(res.changedAllowedPaths).toContain('src/café.ts');
+      expect(res.changedAllowedPaths).toContain('src/a b/c.ts');
+      const touched = assertPatchTouchesOnlyAllowedPaths(res.patch, ['src/**']);
+      expect(touched).toContain('src/café.ts');
+      expect(touched).toContain('src/a b/c.ts');
+    } finally {
+      if (prevParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+      else process.env.GIT_CONFIG_PARAMETERS = prevParams;
+      if (prevCount === undefined) delete process.env.GIT_CONFIG_COUNT;
+      else process.env.GIT_CONFIG_COUNT = prevCount;
+      if (prevKey0 === undefined) delete process.env.GIT_CONFIG_KEY_0;
+      else process.env.GIT_CONFIG_KEY_0 = prevKey0;
+      if (prevVal0 === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+      else process.env.GIT_CONFIG_VALUE_0 = prevVal0;
+      await checkout.cleanup();
+    }
+
+    // Embedded ** inside segment (`src/**a/foo.ts`): symlinked `src/xa` is caught while `src/sub` is out-of-scope
+    {
+      const c = await materializeDetachedBaseCheckout({ targetRepository: targetRepo, baseSha });
+      const outsideDir = path.join(tempDir, 'outside-xa');
+      await mkdir(outsideDir, { recursive: true });
+      await writeFile(path.join(outsideDir, 'foo.ts'), 'secret\n', 'utf8');
+      try {
+        await symlink(outsideDir, path.join(c.checkoutPath, 'src', 'xa'));
+        const caught = extractFilteredCandidatePatch({
+          checkoutPath: c.checkoutPath,
+          baseGitDir: c.baseGitDir,
+          baseSha,
+          allowedPaths: ['src/**a/foo.ts'],
+        });
+        expect(caught).toMatchObject({ ok: false, reason: 'unsafe-allowed-path', evidence: { path: 'src/xa', kind: 'symlink' } });
+      } finally {
+        await c.cleanup();
+      }
+    }
+  });
 });

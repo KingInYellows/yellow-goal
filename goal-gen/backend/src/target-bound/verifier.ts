@@ -164,9 +164,11 @@ export async function verifyTargetBoundPatch(
         };
       }
 
-      const diffNames = runTargetBoundGit(['diff', '--cached', '--name-only', '-z', input.baseSha], checkout.checkoutPath, {
-        env: applyEnv,
-      });
+      const diffNames = runTargetBoundGit(
+        ['-c', 'core.quotePath=false', 'diff', '--cached', '--name-only', '--no-renames', '-z', input.baseSha],
+        checkout.checkoutPath,
+        { env: applyEnv },
+      );
       if (diffNames.status !== 0) {
         return {
           accepted: false,
@@ -200,7 +202,9 @@ export async function verifyTargetBoundPatch(
         }
       }
 
-      const lsFiles = runTargetBoundGit(['ls-files', '-s'], checkout.checkoutPath, { env: applyEnv });
+      const lsFiles = runTargetBoundGit(['-c', 'core.quotePath=false', 'ls-files', '-s'], checkout.checkoutPath, {
+        env: applyEnv,
+      });
       if (lsFiles.status !== 0) {
         return {
           accepted: false,

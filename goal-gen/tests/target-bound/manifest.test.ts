@@ -221,6 +221,16 @@ describe('target-bound manifest (TBX-R8, R9, R13)', () => {
     expect(couldDirectoryContainAllowedPaths('other/sub', ['src/**/foo.ts'])).toBe(false);
     expect(couldDirectoryContainAllowedPaths('.git', ['src/**'])).toBe(false);
     expect(isPathAllowed('.git/HEAD', ['src/**'])).toBe(false);
+
+    // Non-standalone ** embedded inside a segment only matches within that single segment
+    expect(isPathAllowed('src/xa/foo.ts', ['src/**a/foo.ts'])).toBe(true);
+    expect(couldDirectoryContainAllowedPaths('src/xa', ['src/**a/foo.ts'])).toBe(true);
+    expect(isPathAllowed('src/sub/xa/foo.ts', ['src/**a/foo.ts'])).toBe(false);
+    expect(couldDirectoryContainAllowedPaths('src/sub', ['src/**a/foo.ts'])).toBe(false);
+    expect(isPathAllowed('src/axyz/foo.ts', ['src/a**/foo.ts'])).toBe(true);
+    expect(couldDirectoryContainAllowedPaths('src/axyz', ['src/a**/foo.ts'])).toBe(true);
+    expect(isPathAllowed('src/a/sub/foo.ts', ['src/a**/foo.ts'])).toBe(false);
+    expect(couldDirectoryContainAllowedPaths('src/a/sub', ['src/a**/foo.ts'])).toBe(false);
   });
 
   it('rejects missing, short, branch, tree OID, and unknown baseSha with BASE_SHA_UNKNOWN (TBX-R9)', () => {
