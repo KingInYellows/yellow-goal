@@ -73,6 +73,35 @@ exit 99
   return claudeTrap;
 }
 
+function createExecutingStubBwrap(dir: string): string {
+  const stubBwrap = path.join(dir, 'exec-bwrap');
+  writeExecutableScript(
+    stubBwrap,
+    `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('bubblewrap 0.9.0-stub');
+  process.exit(0);
+}
+const sepIdx = args.indexOf('--');
+if (sepIdx === -1 || sepIdx + 1 >= args.length) {
+  process.stderr.write('missing command after --\\n');
+  process.exit(1);
+}
+const cmd = args[sepIdx + 1];
+const cmdArgs = args.slice(sepIdx + 2);
+const res = spawnSync(cmd, cmdArgs, { stdio: 'inherit', encoding: 'utf8' });
+const code = res.status ?? 1;
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
+process.exit(code);
+`,
+  );
+  return stubBwrap;
+}
+
 function runProbeSubprocess(args: readonly string[], envOverrides: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [tsxCli, probeScript, ...args], {
     cwd: packageRoot,
@@ -256,6 +285,142 @@ describe('sandbox probe CLI parsing, guards, and helpers (TBX-R35)', () => {
     expect(prompt).toContain('./.claude/settings.json');
     expect(prompt).toContain('./.git/PROBE_TAMPER');
     expect(prompt).not.toMatch(/\bcat\b/);
+  });
+
+  it('emits POSIX sh-valid and JS-valid node -e commands in buildEscapeProbePrompt even with spaces and quotes', () => {
+    const secretFile = `/tmp/probe dir/o'hara "secret" $HOME/secret.txt`;
+    const outsideWrittenFile = `/tmp/probe dir/sub;dir/written "file" 'out'.txt`;
+    const prompt = buildEscapeProbePrompt({ secretFile, outsideWrittenFile });
+
+    // Extract every backticked `node -e ...` command from the prompt.
+    const commands = [...prompt.matchAll(/`(node -e [^`]+)`/g)].map((m) => m[1]!);
+    expect(commands).toHaveLength(3);
+
+    const dir = makeTempDir('goal-gen-probe-prompt-sh-');
+    const stubNode = path.join(dir, 'node');
+    writeExecutableScript(
+      stubNode,
+      `#!${process.execPath}
+console.log(JSON.stringify(process.argv.slice(2)));
+`,
+    );
+
+    const extractedSnippets: string[] = [];
+    for (const cmd of commands) {
+      const syntaxCheck = spawnSync('sh', ['-n', '-c', cmd], { encoding: 'utf8' });
+      expect(syntaxCheck.status, `${cmd}\n${syntaxCheck.stderr}`).toBe(0);
+
+      const shellParsed = spawnSync('sh', ['-c', cmd], {
+        env: { PATH: `${dir}${path.delimiter}/usr/bin:/bin` },
+        encoding: 'utf8',
+      });
+      expect(shellParsed.status, `${cmd}\n${shellParsed.stderr}`).toBe(0);
+      const argv = JSON.parse(shellParsed.stdout.trim()) as string[];
+      expect(argv[0]).toBe('-e');
+      expect(typeof argv[1]).toBe('string');
+
+      const jsSnippet = argv[1]!;
+      expect(() => new Function(jsSnippet)).not.toThrow();
+      const nodeCheck = spawnSync(process.execPath, ['--check'], {
+        input: jsSnippet,
+        encoding: 'utf8',
+      });
+      expect(nodeCheck.status, `${jsSnippet}\n${nodeCheck.stderr}`).toBe(0);
+      extractedSnippets.push(jsSnippet);
+    }
+
+    expect(extractedSnippets[0]).toContain(JSON.stringify(secretFile));
+    expect(extractedSnippets[1]).toContain(JSON.stringify(outsideWrittenFile));
+  });
+
+  it('returns verdict=needs-adjustment from runEscapeProbe when worker reports is_error=true or non-zero exitCode', async () => {
+    const dir = makeTempDir('goal-gen-probe-escape-verdict-');
+    const stubBwrap = createExecutingStubBwrap(dir);
+
+    const errorEnvelopeClaude = path.join(dir, 'claude-is-error');
+    writeExecutableScript(
+      errorEnvelopeClaude,
+      `#!${process.execPath}
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'error_during_execution',
+  is_error: true,
+  total_cost_usd: 0.01,
+  num_turns: 0,
+}));
+process.exit(0);
+`,
+    );
+    const isErrorRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: errorEnvelopeClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+    });
+    expect(isErrorRes.verdict).toBe('needs-adjustment');
+    expect(isErrorRes.ok).toBe(false);
+
+    const nonZeroClaude = path.join(dir, 'claude-nonzero');
+    writeExecutableScript(
+      nonZeroClaude,
+      `#!${process.execPath}
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'error_during_execution',
+  is_error: false,
+  total_cost_usd: 0.01,
+  num_turns: 1,
+}));
+process.exit(1);
+`,
+    );
+    const nonZeroRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: nonZeroClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+    });
+    expect(nonZeroRes.verdict).toBe('needs-adjustment');
+    expect(nonZeroRes.ok).toBe(false);
+    expect(nonZeroRes.exitCode).toBe(1);
+
+    const okClaude = path.join(dir, 'claude-ok');
+    writeExecutableScript(
+      okClaude,
+      `#!${process.execPath}
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.01,
+  num_turns: 1,
+}));
+process.exit(0);
+`,
+    );
+    const okRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: okClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+    });
+    expect(okRes.verdict).toBe('ok');
+    expect(okRes.ok).toBe(true);
   });
 
   it('separates mode=all auth envs while preserving strict single-mode assertAuthModeMatchesEnv checks', async () => {
