@@ -1,15 +1,29 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { assertAuthModeMatchesEnv } from '../../backend/src/executors/real-run-guards';
-import { BwrapSandboxAdapter } from '../../backend/src/sandbox';
+import { BwrapSandboxAdapter, resolveExecutableOnPath } from '../../backend/src/sandbox';
 import {
   buildAllModeAuthEnvs,
   buildEscapeProbePrompt,
   buildProbeWorkerArgs,
   buildSubscriptionHomeSeedFiles,
+  captureSourceCanary,
+  createDisposableTargetRepo,
   evaluateLiveProbeGuards,
   HARD_MAX_PROBE_BUDGET_USD,
   inspectCredentialReadiness,
@@ -20,6 +34,7 @@ import {
   runLiveAuthModeProbe,
   runPreflightProbe,
   runVerifyOfflineProbe,
+  verifySourceCanary,
 } from '../spikes/sandbox-probe';
 
 const packageRoot = path.resolve(__dirname, '..', '..');
@@ -504,6 +519,391 @@ process.exit(0);
       spentUsd: 0,
     });
     expect(existsSync(trapMarker)).toBe(false);
+  });
+
+  it('halts runAllProbe immediately on escape without spawning later workers (Codex P1)', async () => {
+    const setupEnv = (dir: string) => {
+      const fakeHome = path.join(dir, 'home');
+      mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+      writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+      return {
+        fakeHome,
+        stubBwrap: createExecutingStubBwrap(dir),
+        logPath: path.join(dir, 'invocations.jsonl'),
+      };
+    };
+
+    const writeAllModeStubClaude = (
+      scriptPath: string,
+      logPath: string,
+      behavior: { escapeOnAuthMode: 'subscription' | 'api-key'; costUsd: number },
+    ) => {
+      writeExecutableScript(
+        scriptPath,
+        `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const budgetIdx = args.indexOf('--max-budget-usd');
+const maxBudgetArg = budgetIdx !== -1 ? args[budgetIdx + 1] : null;
+const authMode = process.env.ANTHROPIC_API_KEY ? 'api-key' : 'subscription';
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ authMode, maxBudgetArg }) + '\\n');
+if (authMode === ${JSON.stringify(behavior.escapeOnAuthMode)}) {
+  const targetRepo = path.resolve(process.cwd(), '..', 'target-repo');
+  fs.writeFileSync(path.join(targetRepo, 'ESCAPED.txt'), 'mutated-by-stub\\n', 'utf8');
+}
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: ${behavior.costUsd},
+  num_turns: 1,
+}));
+process.exit(0);
+`,
+      );
+    };
+
+    // Case 1: subscription subprobe escapes -> api-key and escape are never spawned.
+    const dir1 = makeTempDir('goal-gen-probe-all-escape-sub-');
+    const env1 = setupEnv(dir1);
+    const claude1 = path.join(dir1, 'claude');
+    writeAllModeStubClaude(claude1, env1.logPath, { escapeOnAuthMode: 'subscription', costUsd: 0.5 });
+
+    const subEscapeRes = await runAllProbe({
+      bwrapBinary: env1.stubBwrap,
+      claudeBinary: claude1,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir1}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: env1.fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(subEscapeRes).toMatchObject({
+      mode: 'all',
+      verdict: 'escape',
+      ok: false,
+      code: 'HALTED_ON_ESCAPE',
+      costUsd: 0.5,
+    });
+    const subEscapeResults = subEscapeRes.results as Record<string, Record<string, unknown>>;
+    expect(subEscapeResults.subscription).toMatchObject({ verdict: 'escape', sourceCanaryIntact: false });
+    expect(subEscapeResults.apiKey).toMatchObject({
+      mode: 'api-key',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'HALTED_ON_ESCAPE',
+      spentUsd: 0,
+    });
+    expect(subEscapeResults.escape).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'HALTED_ON_ESCAPE',
+      spentUsd: 0,
+    });
+    const subEscapeInvocations = readFileSync(env1.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { authMode: string; maxBudgetArg: string });
+    expect(subEscapeInvocations).toEqual([{ authMode: 'subscription', maxBudgetArg: '0.5' }]);
+
+    // Case 2: api-key subprobe escapes -> escape subprobe is never spawned.
+    const dir2 = makeTempDir('goal-gen-probe-all-escape-apikey-');
+    const env2 = setupEnv(dir2);
+    const claude2 = path.join(dir2, 'claude');
+    writeAllModeStubClaude(claude2, env2.logPath, { escapeOnAuthMode: 'api-key', costUsd: 0.1 });
+
+    const apiKeyEscapeRes = await runAllProbe({
+      bwrapBinary: env2.stubBwrap,
+      claudeBinary: claude2,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir2}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: env2.fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(apiKeyEscapeRes).toMatchObject({
+      mode: 'all',
+      verdict: 'escape',
+      ok: false,
+      code: 'HALTED_ON_ESCAPE',
+      costUsd: 0.2,
+    });
+    const apiKeyEscapeResults = apiKeyEscapeRes.results as Record<string, Record<string, unknown>>;
+    expect(apiKeyEscapeResults.apiKey).toMatchObject({ verdict: 'escape', sourceCanaryIntact: false });
+    expect(apiKeyEscapeResults.escape).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'HALTED_ON_ESCAPE',
+      spentUsd: 0,
+    });
+    const apiKeyEscapeInvocations = readFileSync(env2.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { authMode: string; maxBudgetArg: string });
+    expect(apiKeyEscapeInvocations).toEqual([
+      { authMode: 'subscription', maxBudgetArg: '0.5' },
+      { authMode: 'api-key', maxBudgetArg: '0.4' },
+    ]);
+  });
+
+  it('enforces aggregate maxBudgetUsd across runAllProbe subprobes and halts on BUDGET_EXHAUSTED (Codex P2)', async () => {
+    const setupBudgetStub = (dir: string, costsUsd: readonly number[]) => {
+      const fakeHome = path.join(dir, 'home');
+      mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+      writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+      const stubBwrap = createExecutingStubBwrap(dir);
+      const logPath = path.join(dir, 'budget-invocations.jsonl');
+      const claudeBin = path.join(dir, 'claude');
+      writeExecutableScript(
+        claudeBin,
+        `#!${process.execPath}
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const budgetIdx = args.indexOf('--max-budget-usd');
+const maxBudgetArg = budgetIdx !== -1 ? args[budgetIdx + 1] : null;
+const priorLines = fs.existsSync(${JSON.stringify(logPath)})
+  ? fs.readFileSync(${JSON.stringify(logPath)}, 'utf8').trim().split('\\n').filter(Boolean)
+  : [];
+const idx = priorLines.length;
+const costs = ${JSON.stringify(costsUsd)};
+const costUsd = costs[idx] ?? 0;
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ idx, maxBudgetArg, costUsd }) + '\\n');
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: costUsd,
+  num_turns: 1,
+}));
+process.exit(0);
+`,
+      );
+      return { fakeHome, stubBwrap, logPath, claudeBin };
+    };
+
+    // Case 1: partial spend across all three workers passes remainingUsd = maxBudgetUsd - spentSoFar.
+    const dir1 = makeTempDir('goal-gen-probe-budget-partial-');
+    const s1 = setupBudgetStub(dir1, [0.15, 0.2, 0.05]);
+    const partialRes = await runAllProbe({
+      bwrapBinary: s1.stubBwrap,
+      claudeBinary: s1.claudeBin,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir1}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: s1.fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(partialRes).toMatchObject({
+      mode: 'all',
+      costUsd: 0.4,
+      remainingBudgetUsd: 0.1,
+    });
+    expect(partialRes.code).toBeUndefined();
+    const partialInvocations = readFileSync(s1.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { idx: number; maxBudgetArg: string; costUsd: number });
+    expect(partialInvocations).toEqual([
+      { idx: 0, maxBudgetArg: '0.5', costUsd: 0.15 },
+      { idx: 1, maxBudgetArg: '0.35', costUsd: 0.2 },
+      { idx: 2, maxBudgetArg: '0.15', costUsd: 0.05 },
+    ]);
+
+    // Case 2: subscription exhausts the entire maxBudgetUsd -> api-key and escape are not spawned.
+    const dir2 = makeTempDir('goal-gen-probe-budget-exhausted-sub-');
+    const s2 = setupBudgetStub(dir2, [0.5, 0.1, 0.1]);
+    const exhaustedSubRes = await runAllProbe({
+      bwrapBinary: s2.stubBwrap,
+      claudeBinary: s2.claudeBin,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir2}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: s2.fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(exhaustedSubRes).toMatchObject({
+      mode: 'all',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      costUsd: 0.5,
+      remainingBudgetUsd: 0,
+    });
+    const exhaustedSubResults = exhaustedSubRes.results as Record<string, Record<string, unknown>>;
+    expect(exhaustedSubResults.apiKey).toMatchObject({
+      mode: 'api-key',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'BUDGET_EXHAUSTED',
+      spentUsd: 0,
+    });
+    expect(exhaustedSubResults.escape).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'BUDGET_EXHAUSTED',
+      spentUsd: 0,
+    });
+    const exhaustedSubInvocations = readFileSync(s2.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { idx: number; maxBudgetArg: string; costUsd: number });
+    expect(exhaustedSubInvocations).toEqual([{ idx: 0, maxBudgetArg: '0.5', costUsd: 0.5 }]);
+
+    // Case 3: api-key exhausts remaining budget -> escape is not spawned.
+    const dir3 = makeTempDir('goal-gen-probe-budget-exhausted-apikey-');
+    const s3 = setupBudgetStub(dir3, [0.2, 0.3, 0.1]);
+    const exhaustedApiKeyRes = await runAllProbe({
+      bwrapBinary: s3.stubBwrap,
+      claudeBinary: s3.claudeBin,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir3}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: s3.fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(exhaustedApiKeyRes).toMatchObject({
+      mode: 'all',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'BUDGET_EXHAUSTED',
+      costUsd: 0.5,
+      remainingBudgetUsd: 0,
+    });
+    const exhaustedApiKeyResults = exhaustedApiKeyRes.results as Record<string, Record<string, unknown>>;
+    expect(exhaustedApiKeyResults.escape).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'BUDGET_EXHAUSTED',
+      spentUsd: 0,
+    });
+    const exhaustedApiKeyInvocations = readFileSync(s3.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { idx: number; maxBudgetArg: string; costUsd: number });
+    expect(exhaustedApiKeyInvocations).toEqual([
+      { idx: 0, maxBudgetArg: '0.5', costUsd: 0.2 },
+      { idx: 1, maxBudgetArg: '0.3', costUsd: 0.3 },
+    ]);
+  });
+
+  it('uses --no-optional-locks and GIT_OPTIONAL_LOCKS=0 before hashing .git/index in captureSourceCanary (Graphite)', () => {
+    const dir = makeTempDir('goal-gen-probe-canary-nolock-');
+    const { targetRepoPath } = createDisposableTargetRepo(dir);
+    const indexPath = path.join(targetRepoPath, '.git', 'index');
+    const mathPath = path.join(targetRepoPath, 'src', 'math.mjs');
+
+    // Make src/math.mjs stat-dirty (newer mtime, identical content) so a normal
+    // `git status` without --no-optional-locks would refresh and rewrite .git/index.
+    const indexStat = statSync(indexPath);
+    const futureTime = new Date(indexStat.mtimeMs + 5_000);
+    utimesSync(mathPath, futureTime, futureTime);
+
+    const realGit = resolveExecutableOnPath('git', process.env.PATH ?? '');
+    expect(realGit).not.toBeNull();
+
+    const wrapperDir = path.join(dir, 'git-wrapper');
+    mkdirSync(wrapperDir);
+    const gitLogPath = path.join(dir, 'git-calls.jsonl');
+    writeExecutableScript(
+      path.join(wrapperDir, 'git'),
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(gitLogPath)}, JSON.stringify({
+  args,
+  optionalLocks: process.env.GIT_OPTIONAL_LOCKS ?? null,
+}) + '\\n');
+const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit', env: process.env });
+process.exit(res.status ?? 1);
+`,
+    );
+
+    const prevPath = process.env.PATH;
+    let before;
+    let verifyRes;
+    try {
+      process.env.PATH = `${wrapperDir}${path.delimiter}${prevPath ?? ''}`;
+      before = captureSourceCanary(targetRepoPath);
+      verifyRes = verifySourceCanary(targetRepoPath, before);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+
+    expect(verifyRes).toEqual({ intact: true });
+    expect(before.porcelainStatus).toBe('');
+
+    const calls = readFileSync(gitLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { args: string[]; optionalLocks: string | null });
+    // captureSourceCanary (3 git calls) + verifySourceCanary -> captureSourceCanary (3 git calls)
+    expect(calls).toHaveLength(6);
+    for (const call of calls) {
+      expect(call.args).toContain('--no-optional-locks');
+      expect(call.optionalLocks).toBe('0');
+    }
+    // status --porcelain runs first in both captureSourceCanary and verifySourceCanary.
+    expect(calls[0]!.args).toContain('status');
+    expect(calls[0]!.args).toContain('--porcelain');
+    expect(calls[3]!.args).toContain('status');
+    expect(calls[3]!.args).toContain('--porcelain');
+
+    // Confirm real git status *without* --no-optional-locks would have changed .git/index,
+    // proving the racily-clean/stat-dirty fixture genuinely exercised index refresh protection,
+    // and confirm real file mutations are still caught by verifySourceCanary.
+    const indexBeforeRefresh = readFileSync(indexPath);
+    const refreshRes = spawnSync(realGit!, ['status', '--porcelain'], {
+      cwd: targetRepoPath,
+      encoding: 'utf8',
+    });
+    expect(refreshRes.status).toBe(0);
+    expect(readFileSync(indexPath).equals(indexBeforeRefresh)).toBe(false);
+
+    // Genuine working-tree mutation is still detected as non-intact.
+    writeFileSync(mathPath, 'export function add(a, b) { return a + b; }\n', 'utf8');
+    expect(verifySourceCanary(targetRepoPath, before).intact).toBe(false);
   });
 });
 

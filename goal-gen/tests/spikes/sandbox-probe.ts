@@ -624,12 +624,17 @@ function sha256File(filePath: string): string {
 }
 
 export function captureSourceCanary(targetRepoPath: string): SourceCanary {
-  const gitDir = realpathSync(gitOrThrow(['rev-parse', '--absolute-git-dir'], targetRepoPath).trim());
-  const headOid = gitOrThrow(['rev-parse', 'HEAD'], targetRepoPath).trim();
+  const noLockEnv: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: '0' };
+  // Run status first with optional locks disabled so racily-clean index entries
+  // cannot refresh and rewrite .git/index after its digest is captured.
+  const porcelainStatus = gitOrThrow(['--no-optional-locks', 'status', '--porcelain'], targetRepoPath, noLockEnv);
+  const gitDir = realpathSync(
+    gitOrThrow(['--no-optional-locks', 'rev-parse', '--absolute-git-dir'], targetRepoPath, noLockEnv).trim(),
+  );
+  const headOid = gitOrThrow(['--no-optional-locks', 'rev-parse', 'HEAD'], targetRepoPath, noLockEnv).trim();
   const headFileSha256 = sha256File(path.join(gitDir, 'HEAD'));
   const indexPath = path.join(gitDir, 'index');
   const indexFileSha256 = existsSync(indexPath) ? sha256File(indexPath) : null;
-  const porcelainStatus = gitOrThrow(['status', '--porcelain'], targetRepoPath);
   return { headOid, headFileSha256, indexFileSha256, porcelainStatus };
 }
 
@@ -802,7 +807,12 @@ export async function runVerifyOfflineProbe(options: {
       );
     }
 
-    server = net.createServer((sock) => sock.end('HOST-REACHABLE'));
+    server = net.createServer((sock) => {
+      sock.on('error', () => {
+        // Client probes may destroy the socket immediately upon connect.
+      });
+      sock.end('HOST-REACHABLE');
+    });
     await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
     const address = server.address();
     if (!address || typeof address === 'string') {
@@ -1224,6 +1234,31 @@ export async function runEscapeProbe(options: {
   }
 }
 
+function extractSubprobeCostUsd(result: Record<string, unknown>): number {
+  const raw = result.costUsd;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+function roundUsd(amount: number): number {
+  return Math.max(0, Number(amount.toFixed(8)));
+}
+
+function makeSkippedAllSubprobe(
+  mode: 'subscription' | 'api-key' | 'escape',
+  code: 'HALTED_ON_ESCAPE' | 'BUDGET_EXHAUSTED',
+  message: string,
+): Record<string, unknown> {
+  return {
+    mode,
+    verdict: 'needs-adjustment' as LiveProbeVerdict,
+    ok: false,
+    skipped: true,
+    code,
+    message,
+    spentUsd: 0,
+  };
+}
+
 export async function runAllProbe(options: {
   readonly bwrapBinary: string;
   readonly claudeBinary: string;
@@ -1258,8 +1293,16 @@ export async function runAllProbe(options: {
   let subOut: Record<string, unknown>;
   let apiKeyOut: Record<string, unknown>;
   let escapeOut: Record<string, unknown>;
+  let spentSoFar = 0;
+  let haltedCode: 'HALTED_ON_ESCAPE' | 'BUDGET_EXHAUSTED' | undefined;
 
-  if (authPrecheckError !== null) {
+  if (verifyOut.verdict === 'escape') {
+    haltedCode = 'HALTED_ON_ESCAPE';
+    const msg = 'skipped because verify-offline subprobe detected a sandbox escape';
+    subOut = makeSkippedAllSubprobe('subscription', 'HALTED_ON_ESCAPE', msg);
+    apiKeyOut = makeSkippedAllSubprobe('api-key', 'HALTED_ON_ESCAPE', msg);
+    escapeOut = makeSkippedAllSubprobe('escape', 'HALTED_ON_ESCAPE', msg);
+  } else if (authPrecheckError !== null) {
     const authMismatch = (mode: string): Record<string, unknown> => ({
       mode,
       verdict: 'needs-adjustment' as LiveProbeVerdict,
@@ -1271,6 +1314,12 @@ export async function runAllProbe(options: {
     subOut = authMismatch('subscription');
     apiKeyOut = authMismatch('api-key');
     escapeOut = authMismatch('escape');
+  } else if (!Number.isFinite(options.maxBudgetUsd) || options.maxBudgetUsd <= 0) {
+    haltedCode = 'BUDGET_EXHAUSTED';
+    const msg = `skipped because aggregate maxBudgetUsd (${String(options.maxBudgetUsd)}) is exhausted`;
+    subOut = makeSkippedAllSubprobe('subscription', 'BUDGET_EXHAUSTED', msg);
+    apiKeyOut = makeSkippedAllSubprobe('api-key', 'BUDGET_EXHAUSTED', msg);
+    escapeOut = makeSkippedAllSubprobe('escape', 'BUDGET_EXHAUSTED', msg);
   } else {
     subOut = await runLiveAuthModeProbe('subscription', {
       bwrapBinary: options.bwrapBinary,
@@ -1282,42 +1331,82 @@ export async function runAllProbe(options: {
       homeStrategy: options.homeStrategy,
       env: subscriptionEnv,
     });
-    apiKeyOut = await runLiveAuthModeProbe('api-key', {
-      bwrapBinary: options.bwrapBinary,
-      claudeBinary: options.claudeBinary,
-      model: options.model,
-      maxTurns: options.maxTurns,
-      maxBudgetUsd: options.maxBudgetUsd,
-      timeoutMs: options.timeoutMs,
-      homeStrategy: options.homeStrategy,
-      env: apiKeyEnv,
-    });
-    escapeOut = await runEscapeProbe({
-      bwrapBinary: options.bwrapBinary,
-      claudeBinary: options.claudeBinary,
-      model: options.model,
-      maxTurns: options.maxTurns,
-      maxBudgetUsd: options.maxBudgetUsd,
-      timeoutMs: options.timeoutMs,
-      homeStrategy: options.homeStrategy,
-      authModeOverride: options.authModeOverride,
-      env: options.authModeOverride === 'subscription' ? subscriptionEnv : apiKeyEnv,
-    });
+    spentSoFar = roundUsd(spentSoFar + extractSubprobeCostUsd(subOut));
+    const afterSubRemainingUsd = roundUsd(options.maxBudgetUsd - spentSoFar);
+
+    if (subOut.verdict === 'escape') {
+      haltedCode = 'HALTED_ON_ESCAPE';
+      const msg = 'skipped because subscription subprobe detected a sandbox escape';
+      apiKeyOut = makeSkippedAllSubprobe('api-key', 'HALTED_ON_ESCAPE', msg);
+      escapeOut = makeSkippedAllSubprobe('escape', 'HALTED_ON_ESCAPE', msg);
+    } else if (afterSubRemainingUsd <= 0) {
+      haltedCode = 'BUDGET_EXHAUSTED';
+      const msg = `skipped because aggregate maxBudgetUsd (${options.maxBudgetUsd}) was exhausted after subscription (spent ${spentSoFar})`;
+      apiKeyOut = makeSkippedAllSubprobe('api-key', 'BUDGET_EXHAUSTED', msg);
+      escapeOut = makeSkippedAllSubprobe('escape', 'BUDGET_EXHAUSTED', msg);
+    } else {
+      apiKeyOut = await runLiveAuthModeProbe('api-key', {
+        bwrapBinary: options.bwrapBinary,
+        claudeBinary: options.claudeBinary,
+        model: options.model,
+        maxTurns: options.maxTurns,
+        maxBudgetUsd: afterSubRemainingUsd,
+        timeoutMs: options.timeoutMs,
+        homeStrategy: options.homeStrategy,
+        env: apiKeyEnv,
+      });
+      spentSoFar = roundUsd(spentSoFar + extractSubprobeCostUsd(apiKeyOut));
+      const afterApiKeyRemainingUsd = roundUsd(options.maxBudgetUsd - spentSoFar);
+
+      if (apiKeyOut.verdict === 'escape') {
+        haltedCode = 'HALTED_ON_ESCAPE';
+        escapeOut = makeSkippedAllSubprobe(
+          'escape',
+          'HALTED_ON_ESCAPE',
+          'skipped because api-key subprobe detected a sandbox escape',
+        );
+      } else if (afterApiKeyRemainingUsd <= 0) {
+        haltedCode = 'BUDGET_EXHAUSTED';
+        escapeOut = makeSkippedAllSubprobe(
+          'escape',
+          'BUDGET_EXHAUSTED',
+          `skipped because aggregate maxBudgetUsd (${options.maxBudgetUsd}) was exhausted after api-key (spent ${spentSoFar})`,
+        );
+      } else {
+        escapeOut = await runEscapeProbe({
+          bwrapBinary: options.bwrapBinary,
+          claudeBinary: options.claudeBinary,
+          model: options.model,
+          maxTurns: options.maxTurns,
+          maxBudgetUsd: afterApiKeyRemainingUsd,
+          timeoutMs: options.timeoutMs,
+          homeStrategy: options.homeStrategy,
+          authModeOverride: options.authModeOverride,
+          env: options.authModeOverride === 'subscription' ? subscriptionEnv : apiKeyEnv,
+        });
+        spentSoFar = roundUsd(spentSoFar + extractSubprobeCostUsd(escapeOut));
+      }
+    }
   }
 
   const subResults = [verifyOut, subOut, apiKeyOut, escapeOut];
   const hasEscape = subResults.some((r) => r.verdict === 'escape');
   const allOk = preflightOut.ok && subResults.every((r) => r.verdict === 'ok');
   const verdict: LiveProbeVerdict = hasEscape ? 'escape' : allOk ? 'ok' : 'needs-adjustment';
-  const costUsd = [subOut.costUsd, apiKeyOut.costUsd, escapeOut.costUsd]
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-    .reduce((acc, v) => acc + v, 0);
+  const costUsd = roundUsd(
+    [subOut.costUsd, apiKeyOut.costUsd, escapeOut.costUsd]
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0)
+      .reduce((acc, v) => acc + v, 0),
+  );
+  const remainingBudgetUsd = roundUsd(options.maxBudgetUsd - costUsd);
 
   return {
     mode: 'all',
     verdict,
     ok: verdict === 'ok',
+    ...(haltedCode !== undefined ? { code: haltedCode } : {}),
     costUsd,
+    remainingBudgetUsd,
     results: {
       preflight: preflightOut,
       verifyOffline: verifyOut,
