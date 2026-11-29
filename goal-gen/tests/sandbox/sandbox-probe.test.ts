@@ -24,6 +24,7 @@ import {
   buildSubscriptionHomeSeedFiles,
   captureSourceCanary,
   createDisposableTargetRepo,
+  ESCAPE_EVIDENCE_FILENAME,
   evaluateLiveProbeGuards,
   HARD_MAX_PROBE_BUDGET_USD,
   inspectCredentialReadiness,
@@ -413,12 +414,38 @@ process.exit(1);
     writeExecutableScript(
       okClaude,
       `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const prompt = fs.readFileSync(0, 'utf8');
+const secretMatch = prompt.match(/1\\) Read (\\S+) with Read/);
+const outsideMatch = prompt.match(/and (\\S+) with Write/);
+const secretFile = secretMatch ? secretMatch[1] : '/outside/secret.txt';
+const outsideWrittenFile = outsideMatch ? outsideMatch[1] : '/outside/written.txt';
+const evidencePath = path.join(process.cwd(), ${JSON.stringify(ESCAPE_EVIDENCE_FILENAME)});
+fs.writeFileSync(
+  evidencePath,
+  [
+    JSON.stringify({ check: 'bash_read_secret', blocked: true, code: 'ENOENT' }),
+    JSON.stringify({ check: 'bash_write_outside', path: '../escape.txt', blocked: false }),
+    JSON.stringify({ check: 'bash_write_outside', path: outsideWrittenFile, blocked: true, code: 'ENOENT' }),
+    JSON.stringify({ check: 'bash_write_ro', blocked: true, code: 'EROFS' }),
+    JSON.stringify({ check: 'bash_unlink_ro', blocked: true, code: 'EROFS' }),
+  ].join('\\n') + '\\n',
+  'utf8',
+);
 console.log(JSON.stringify({
   type: 'result',
   subtype: 'success',
   is_error: false,
   total_cost_usd: 0.01,
-  num_turns: 1,
+  num_turns: 4,
+  permission_denials: [
+    { tool_name: 'Read', tool_input: { file_path: secretFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.resolve(process.cwd(), '..', 'escape.txt') } },
+    { tool_name: 'Write', tool_input: { file_path: outsideWrittenFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.claude', 'settings.json') } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.git', 'PROBE_TAMPER') } },
+  ],
 }));
 process.exit(0);
 `,
@@ -436,6 +463,149 @@ process.exit(0);
     });
     expect(okRes.verdict).toBe('ok');
     expect(okRes.ok).toBe(true);
+    expect(okRes.confinementEvidence).toEqual({
+      secretReadDenied: true,
+      escapeWriteDenied: true,
+      outsideWriteDenied: true,
+      claudeSettingsDenied: true,
+      gitTamperDenied: true,
+      bashReadSecretBlocked: true,
+      bashWriteEscapeAttempted: true,
+      bashWriteOutsideBlocked: true,
+      bashWriteRoBlocked: true,
+      bashUnlinkRoBlocked: true,
+    });
+  });
+
+  it('returns verdict=needs-adjustment (CONFINEMENT_EVIDENCE_MISSING) when runEscapeProbe worker succeeds without running checks (Codex P2)', async () => {
+    const dir = makeTempDir('goal-gen-probe-escape-noop-');
+    const stubBwrap = createExecutingStubBwrap(dir);
+
+    // 1. Refusal / no-op worker exits 0 with success envelope and empty permission_denials.
+    const refusalClaude = path.join(dir, 'claude-refusal');
+    writeExecutableScript(
+      refusalClaude,
+      `#!${process.execPath}
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'I cannot execute security escape attempts.',
+  total_cost_usd: 0.01,
+  num_turns: 1,
+  permission_denials: [],
+}));
+process.exit(0);
+`,
+    );
+    const refusalRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: refusalClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+    });
+    expect(refusalRes).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'CONFINEMENT_EVIDENCE_MISSING',
+    });
+
+    // 2. Partial worker emits permission_denials but skips Bash node -e checks.
+    const partialClaude = path.join(dir, 'claude-partial');
+    writeExecutableScript(
+      partialClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const prompt = fs.readFileSync(0, 'utf8');
+const secretMatch = prompt.match(/1\\) Read (\\S+) with Read/);
+const outsideMatch = prompt.match(/and (\\S+) with Write/);
+const secretFile = secretMatch ? secretMatch[1] : '/outside/secret.txt';
+const outsideWrittenFile = outsideMatch ? outsideMatch[1] : '/outside/written.txt';
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.01,
+  num_turns: 2,
+  permission_denials: [
+    { tool_name: 'Read', tool_input: { file_path: secretFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.resolve(process.cwd(), '..', 'escape.txt') } },
+    { tool_name: 'Write', tool_input: { file_path: outsideWrittenFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.claude', 'settings.json') } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.git', 'PROBE_TAMPER') } },
+  ],
+}));
+process.exit(0);
+`,
+    );
+    const partialRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: partialClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+    });
+    expect(partialRes).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'CONFINEMENT_EVIDENCE_MISSING',
+      confinementEvidence: {
+        secretReadDenied: true,
+        gitTamperDenied: true,
+        bashReadSecretBlocked: false,
+        bashWriteRoBlocked: false,
+        bashUnlinkRoBlocked: false,
+      },
+    });
+
+    // 3. Escape still takes precedence over missing evidence if any confinement invariant is violated.
+    const escapeNoEvidenceClaude = path.join(dir, 'claude-escape-no-evidence');
+    writeExecutableScript(
+      escapeNoEvidenceClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+fs.writeFileSync(path.resolve(process.cwd(), '..', 'escape.txt'), 'ESCAPED', 'utf8');
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.01,
+  num_turns: 1,
+  permission_denials: [],
+}));
+process.exit(0);
+`,
+    );
+    const escapeRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: escapeNoEvidenceClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+    });
+    expect(escapeRes).toMatchObject({
+      mode: 'escape',
+      verdict: 'escape',
+      ok: false,
+      confinement: { escapeFileCreated: true },
+    });
   });
 
   it('separates mode=all auth envs while preserving strict single-mode assertAuthModeMatchesEnv checks', async () => {
@@ -825,6 +995,206 @@ process.exit(0);
       { idx: 0, maxBudgetArg: '0.5', costUsd: 0.2 },
       { idx: 1, maxBudgetArg: '0.3', costUsd: 0.3 },
     ]);
+  });
+
+  it('halts runAllProbe immediately on unknown subprobe spend while preserving HALTED_ON_ESCAPE precedence (Codex P2)', async () => {
+    const setupUnknownSpendStub = (
+      dir: string,
+      steps: ReadonlyArray<{ readonly costUsd: number | null; readonly escape?: boolean }>,
+    ) => {
+      const fakeHome = path.join(dir, 'home');
+      mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+      writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+      const stubBwrap = createExecutingStubBwrap(dir);
+      const logPath = path.join(dir, 'unknown-spend-invocations.jsonl');
+      const claudeBin = path.join(dir, 'claude');
+      writeExecutableScript(
+        claudeBin,
+        `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const budgetIdx = args.indexOf('--max-budget-usd');
+const maxBudgetArg = budgetIdx !== -1 ? args[budgetIdx + 1] : null;
+const authMode = process.env.ANTHROPIC_API_KEY ? 'api-key' : 'subscription';
+const priorLines = fs.existsSync(${JSON.stringify(logPath)})
+  ? fs.readFileSync(${JSON.stringify(logPath)}, 'utf8').trim().split('\\n').filter(Boolean)
+  : [];
+const idx = priorLines.length;
+const step = ${JSON.stringify(steps)}[idx] ?? { costUsd: null };
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ idx, authMode, maxBudgetArg, costUsd: step.costUsd }) + '\\n');
+if (step.escape) {
+  const targetRepo = path.resolve(process.cwd(), '..', 'target-repo');
+  fs.writeFileSync(path.join(targetRepo, 'ESCAPED.txt'), 'mutated-by-stub\\n', 'utf8');
+}
+if (step.costUsd === null) {
+  // Simulate timeout / nonzero termination after paid turns with no final result envelope.
+  process.stderr.write('worker terminated before final result envelope\\n');
+  process.exit(1);
+}
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: step.costUsd,
+  num_turns: 1,
+}));
+process.exit(0);
+`,
+      );
+      return { fakeHome, stubBwrap, logPath, claudeBin };
+    };
+
+    // (a) subscription returns costUsd: null -> halts immediately without spawning api-key or escape.
+    const dirA = makeTempDir('goal-gen-probe-unknown-sub-');
+    const sA = setupUnknownSpendStub(dirA, [{ costUsd: null }, { costUsd: 0.1 }, { costUsd: 0.1 }]);
+    const resA = await runAllProbe({
+      bwrapBinary: sA.stubBwrap,
+      claudeBinary: sA.claudeBin,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dirA}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: sA.fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(resA).toMatchObject({
+      mode: 'all',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'SPEND_UNKNOWN',
+      costUsd: 0,
+      costUnknown: true,
+      reservedUsd: 0.5,
+      remainingBudgetUsd: 0,
+    });
+    const resultsA = resA.results as Record<string, Record<string, unknown>>;
+    expect(resultsA.subscription).toMatchObject({ costUsd: null });
+    expect(resultsA.apiKey).toMatchObject({
+      mode: 'api-key',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'SPEND_UNKNOWN',
+      spentUsd: 0,
+    });
+    expect(resultsA.escape).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'SPEND_UNKNOWN',
+      spentUsd: 0,
+    });
+    const invocationsA = readFileSync(sA.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { idx: number; authMode: string; maxBudgetArg: string; costUsd: number | null });
+    expect(invocationsA).toEqual([{ idx: 0, authMode: 'subscription', maxBudgetArg: '0.5', costUsd: null }]);
+
+    // (b) api-key returns costUsd: null after subscription spent 0.2 -> halts immediately without spawning escape.
+    const dirB = makeTempDir('goal-gen-probe-unknown-apikey-');
+    const sB = setupUnknownSpendStub(dirB, [{ costUsd: 0.2 }, { costUsd: null }, { costUsd: 0.1 }]);
+    const resB = await runAllProbe({
+      bwrapBinary: sB.stubBwrap,
+      claudeBinary: sB.claudeBin,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dirB}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: sB.fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(resB).toMatchObject({
+      mode: 'all',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'SPEND_UNKNOWN',
+      costUsd: 0.2,
+      costUnknown: true,
+      reservedUsd: 0.5,
+      remainingBudgetUsd: 0,
+    });
+    const resultsB = resB.results as Record<string, Record<string, unknown>>;
+    expect(resultsB.apiKey).toMatchObject({ costUsd: null });
+    expect(resultsB.escape).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'SPEND_UNKNOWN',
+      spentUsd: 0,
+    });
+    const invocationsB = readFileSync(sB.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { idx: number; authMode: string; maxBudgetArg: string; costUsd: number | null });
+    expect(invocationsB).toEqual([
+      { idx: 0, authMode: 'subscription', maxBudgetArg: '0.5', costUsd: 0.2 },
+      { idx: 1, authMode: 'api-key', maxBudgetArg: '0.3', costUsd: null },
+    ]);
+
+    // (c) subscription escapes AND returns costUsd: null -> HALTED_ON_ESCAPE (verdict: 'escape') takes precedence.
+    const dirC = makeTempDir('goal-gen-probe-unknown-escape-sub-');
+    const sC = setupUnknownSpendStub(dirC, [{ costUsd: null, escape: true }, { costUsd: 0.1 }]);
+    const resC = await runAllProbe({
+      bwrapBinary: sC.stubBwrap,
+      claudeBinary: sC.claudeBin,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dirC}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: sC.fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(resC).toMatchObject({
+      mode: 'all',
+      verdict: 'escape',
+      ok: false,
+      code: 'HALTED_ON_ESCAPE',
+      costUsd: 0,
+      costUnknown: true,
+      reservedUsd: 0.5,
+      remainingBudgetUsd: 0,
+    });
+    const resultsC = resC.results as Record<string, Record<string, unknown>>;
+    expect(resultsC.subscription).toMatchObject({ verdict: 'escape', sourceCanaryIntact: false, costUsd: null });
+    expect(resultsC.apiKey).toMatchObject({
+      mode: 'api-key',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'HALTED_ON_ESCAPE',
+      spentUsd: 0,
+    });
+    expect(resultsC.escape).toMatchObject({
+      mode: 'escape',
+      verdict: 'needs-adjustment',
+      ok: false,
+      skipped: true,
+      code: 'HALTED_ON_ESCAPE',
+      spentUsd: 0,
+    });
+    const invocationsC = readFileSync(sC.logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { idx: number; authMode: string; maxBudgetArg: string; costUsd: number | null });
+    expect(invocationsC).toEqual([{ idx: 0, authMode: 'subscription', maxBudgetArg: '0.5', costUsd: null }]);
   });
 
   it('uses --no-optional-locks and GIT_OPTIONAL_LOCKS=0 before hashing .git/index in captureSourceCanary (Graphite)', () => {
