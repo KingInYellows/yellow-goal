@@ -76,6 +76,17 @@ export function newChallenge(): string {
 }
 
 const DISPLAY_MAX_CHARS = 500;
+const UNSAFE_TERMINAL_CHARS =
+  /[\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}]/gu;
+
+/**
+ * Replaces DEL/C1 (including U+009B CSI), soft hyphen, bidi marks/overrides, zero-width and
+ * line-separator characters, variation selectors, BOM, and Unicode tag characters ("ASCII
+ * smuggling") with `?`.
+ */
+export function stripUnsafeTerminalChars(value: string): string {
+  return value.replace(UNSAFE_TERMINAL_CHARS, '?');
+}
 
 /**
  * Request text shown to the approver as one JSON-quoted line: newlines/tabs are escaped, bidi,
@@ -83,9 +94,7 @@ const DISPLAY_MAX_CHARS = 500;
  * agent-authored request can neither disguise itself nor push a fake manifest into view.
  */
 export function displayText(value: string): string {
-  // DEL/C1 (U+009B is CSI on some terminals), soft hyphen, bidi marks/overrides, zero-width and
-  // line separators, variation selectors, BOM, and Unicode tag characters ("ASCII smuggling").
-  const cleaned = value.replace(/[\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}]/gu, '?');
+  const cleaned = stripUnsafeTerminalChars(value);
   // Cap by code points, not UTF-16 units, so the cut never leaves a lone surrogate.
   const codePoints: string[] = [];
   for (const codePoint of cleaned) {
@@ -94,4 +103,32 @@ export function displayText(value: string): string {
   }
   const capped = codePoints.length > DISPLAY_MAX_CHARS ? `${codePoints.slice(0, DISPLAY_MAX_CHARS).join('')}…` : cleaned;
   return JSON.stringify(capped);
+}
+
+/**
+ * Uncapped single-line JSON-quoted rendering with full terminal-control sanitization (`TBX-R10`).
+ */
+export function displayFullText(value: string): string {
+  return JSON.stringify(stripUnsafeTerminalChars(value));
+}
+
+/**
+ * Deeply clones a manifest value while passing all string leaves and keys through
+ * `stripUnsafeTerminalChars` for safe TTY rendering (`TBX-R10`).
+ */
+export function sanitizeManifestForDisplay<T>(value: T): T {
+  if (typeof value === 'string') {
+    return stripUnsafeTerminalChars(value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeManifestForDisplay(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+      stripUnsafeTerminalChars(k),
+      sanitizeManifestForDisplay(v),
+    ]);
+    return Object.fromEntries(entries) as T;
+  }
+  return value;
 }

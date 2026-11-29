@@ -7,6 +7,7 @@
 import { parseArgs } from 'node:util';
 import type { RepositoryGoalRequest } from '../contracts/request';
 import { loadRunRequest } from '../run/request-to-run';
+import type { TargetBoundManifest, TargetBoundRequiredCheck } from '../target-bound/manifest';
 import { readArtifactVersion } from './artifact-version';
 import type { CommandOutput } from './commands';
 import { CliUsageError } from './errors';
@@ -35,12 +36,29 @@ export const RUN_MANIFEST_OPTIONS = {
   'spend-ledger': { type: 'string' },
 } as const;
 
+export const TARGET_BOUND_MANIFEST_OPTIONS = {
+  'target-bound': { type: 'boolean', default: false },
+  'base-sha': { type: 'string' },
+  prompt: { type: 'string' },
+  'allowed-path': { type: 'string', multiple: true },
+  'required-check': { type: 'string', multiple: true },
+  'ro-mount': { type: 'string', multiple: true },
+  'max-attempts': { type: 'string' },
+} as const;
+
+export const ALL_RUN_MANIFEST_OPTIONS = {
+  ...RUN_MANIFEST_OPTIONS,
+  ...TARGET_BOUND_MANIFEST_OPTIONS,
+} as const;
+
 /** Derived from the options table, so a flag added there is typed here automatically. */
 export type ManifestFlagValues = ReturnType<typeof parseArgs<{ options: typeof RUN_MANIFEST_OPTIONS }>>['values'];
+export type AllManifestFlagValues = ReturnType<typeof parseArgs<{ options: typeof ALL_RUN_MANIFEST_OPTIONS }>>['values'];
 
 /** No approval challenge: `run approve` mints a fresh one per ceremony and shows it only on the
  *  controlling terminal, so nothing printed here can stand in for the operator's review (AGX-R2). */
 export type RunManifestOutput = { manifest: RunManifest; manifestHash: string };
+export type AnyRunManifestOutput = { manifest: RunManifest | TargetBoundManifest; manifestHash: string };
 
 type RequiredFlag = 'profile' | 'max-turns' | 'per-action-usd' | 'total-usd' | 'auth-mode' | 'bundle-dir' | 'spend-ledger';
 type OptionalIntegerFlag = 'action-timeout-ms' | 'run-wall-clock-ms' | 'expires-in-minutes';
@@ -62,6 +80,37 @@ function integerFlag(flag: string, raw: string): number {
 function usdFlag(flag: string, raw: string): number {
   if (!/^\d+(\.\d+)?$/.test(raw)) throw new CliUsageError(`--${flag} must be a decimal USD amount, got '${raw}'`);
   return Number(raw);
+}
+
+function parseRequiredCheckJson(raw: string): TargetBoundRequiredCheck {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch (err) {
+    throw new CliUsageError(
+      `--required-check must be JSON {"id":"...","command":"...","cwd":"..."}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new CliUsageError('--required-check must be a JSON object with id, command, and cwd');
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (typeof rec.id !== 'string' || typeof rec.command !== 'string' || typeof rec.cwd !== 'string') {
+    throw new CliUsageError('--required-check object must have string fields id, command, and cwd');
+  }
+  return { id: rec.id, command: rec.command, cwd: rec.cwd };
+}
+
+export function isTargetBoundManifestFlags(values: AllManifestFlagValues): boolean {
+  return (
+    values['target-bound'] === true ||
+    values['base-sha'] !== undefined ||
+    values.prompt !== undefined ||
+    (values['allowed-path']?.length ?? 0) > 0 ||
+    (values['required-check']?.length ?? 0) > 0 ||
+    (values['ro-mount']?.length ?? 0) > 0 ||
+    values['max-attempts'] !== undefined
+  );
 }
 
 /** Builds the manifest from already-parsed flags; range violations surface as MANIFEST_INVALID.
@@ -101,8 +150,71 @@ export async function manifestFromFlags(
   return { manifest, manifestHash, request };
 }
 
-export async function runRunManifest(argv: string[]): Promise<CommandOutput<RunManifestOutput>> {
-  const { values, positionals } = parseArgs({ args: argv, options: RUN_MANIFEST_OPTIONS, allowPositionals: true });
-  const { manifest, manifestHash } = await manifestFromFlags(values, positionals, 'run manifest');
+export async function targetBoundManifestFromFlags(
+  values: AllManifestFlagValues,
+  positionals: string[],
+  verb: string,
+): Promise<{ manifest: TargetBoundManifest; manifestHash: string; request: RepositoryGoalRequest }> {
+  if (values.profile !== undefined) {
+    throw new CliUsageError(`${verb} cannot combine --profile with target-bound flags`);
+  }
+  if (positionals.length !== 1) {
+    throw new CliUsageError(`${verb} requires exactly one <request.json> positional argument`);
+  }
+  const request = await loadRunRequest(positionals[0]!);
+  const optional = (flag: OptionalIntegerFlag): number | undefined => {
+    const raw = values[flag];
+    return raw === undefined ? undefined : integerFlag(flag, raw);
+  };
+
+  const [{ buildTargetBoundManifest, computeTargetBoundManifestHash, validateTargetBoundRoMounts }, { validateTargetBoundBaseSha }] =
+    await Promise.all([import('../target-bound/manifest'), import('../target-bound/checkout')]);
+
+  const { baseSha } = validateTargetBoundBaseSha(request.target.repository, values['base-sha']);
+  const requiredChecks = (values['required-check'] ?? []).map(parseRequiredCheckJson);
+  const maxAttemptsRaw = values['max-attempts'];
+  const maxAttempts = maxAttemptsRaw === undefined ? undefined : integerFlag('max-attempts', maxAttemptsRaw);
+
+  const manifest = buildTargetBoundManifest({
+    engineVersion: await readArtifactVersion(),
+    request,
+    baseSha,
+    ...(values.prompt !== undefined ? { milestonePrompt: values.prompt } : {}),
+    allowedPaths: values['allowed-path'] ?? [],
+    requiredChecks,
+    ...(values['ro-mount'] !== undefined ? { roMounts: values['ro-mount'] } : {}),
+    ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+    allowedTools: values['allowed-tool'] ?? [],
+    maxTurns: integerFlag('max-turns', required(values, 'max-turns')),
+    perActionUsd: usdFlag('per-action-usd', required(values, 'per-action-usd')),
+    totalUsd: usdFlag('total-usd', required(values, 'total-usd')),
+    authMode: required(values, 'auth-mode'),
+    model: values.model,
+    disallowedTools: values['disallowed-tool'],
+    actionTimeoutMs: optional('action-timeout-ms'),
+    runWallClockMs: optional('run-wall-clock-ms'),
+    expiresInMinutes: optional('expires-in-minutes'),
+    bundleDir: required(values, 'bundle-dir'),
+    spendLedgerPath: required(values, 'spend-ledger'),
+  });
+  validateTargetBoundRoMounts(manifest.targetRepository, manifest.roMounts);
+  const manifestHash = computeTargetBoundManifestHash(manifest);
+  return { manifest, manifestHash, request };
+}
+
+export async function anyManifestFromFlags(
+  values: AllManifestFlagValues,
+  positionals: string[],
+  verb: string,
+): Promise<AnyRunManifestOutput & { request: RepositoryGoalRequest }> {
+  if (isTargetBoundManifestFlags(values)) {
+    return targetBoundManifestFromFlags(values, positionals, verb);
+  }
+  return manifestFromFlags(values, positionals, verb);
+}
+
+export async function runRunManifest(argv: string[]): Promise<CommandOutput<AnyRunManifestOutput>> {
+  const { values, positionals } = parseArgs({ args: argv, options: ALL_RUN_MANIFEST_OPTIONS, allowPositionals: true });
+  const { manifest, manifestHash } = await anyManifestFromFlags(values, positionals, 'run manifest');
   return { json: values.json === true, output: { manifest, manifestHash } };
 }

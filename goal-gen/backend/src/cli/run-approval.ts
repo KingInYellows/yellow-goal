@@ -10,6 +10,11 @@ import path from 'node:path';
 import { z } from 'zod';
 import { RunApprovalError, type RunApprovalErrorCode } from './errors';
 import { RunManifestSchema, computeManifestHash, type RunManifest } from './run-manifest';
+import {
+  TargetBoundManifestSchema,
+  computeTargetBoundManifestHash,
+  type TargetBoundManifest,
+} from '../target-bound/manifest';
 
 export const RunApprovalSchemaVersion = 'yellow-goal/run-approval/v1' as const;
 
@@ -30,6 +35,20 @@ const RunApprovalRecordSchema = z
   .strict();
 
 export type RunApprovalRecord = z.infer<typeof RunApprovalRecordSchema>;
+
+const TargetBoundApprovalRecordSchema = z
+  .object({
+    schemaVersion: z.literal(RunApprovalSchemaVersion),
+    approvalId: z.string().uuid(),
+    manifestHash: z.string().regex(/^[0-9a-f]{64}$/),
+    manifest: TargetBoundManifestSchema,
+    createdAt: z.string().datetime(),
+    expiresAt: z.string().datetime(),
+    engineVersion: z.string().min(1),
+  })
+  .strict();
+
+export type TargetBoundApprovalRecord = z.infer<typeof TargetBoundApprovalRecordSchema>;
 
 /** The production clock behind every injectable approval `clock` — never inline `Date.now()`. */
 export const systemClock = (): Date => new Date();
@@ -92,6 +111,59 @@ export function parseRunApprovalRecord(raw: string): RunApprovalRecord {
   }
   const record = parsed.data;
   if (record.manifestHash !== computeManifestHash(record.manifest)) {
+    invalid('approval manifestHash does not match its own manifest');
+  }
+  if (record.engineVersion !== record.manifest.engineVersion) {
+    invalid('approval engineVersion does not match its manifest');
+  }
+  const expected = Date.parse(record.createdAt) + record.manifest.expiresInMinutes * MINUTE_MS;
+  if (Date.parse(record.expiresAt) !== expected) {
+    invalid('approval expiresAt is not createdAt + manifest.expiresInMinutes');
+  }
+  return record;
+}
+
+export function mintTargetBoundApprovalRecord(
+  candidate: TargetBoundManifest,
+  options: MintOptions = {},
+): TargetBoundApprovalRecord {
+  const parsed = TargetBoundManifestSchema.safeParse(candidate);
+  if (!parsed.success) {
+    refuseApproval(
+      'MANIFEST_INVALID',
+      `invalid target-bound manifest: ${parsed.error.issues[0]?.message ?? 'unknown'}`,
+      { issues: parsed.error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })) },
+    );
+  }
+  const manifest = parsed.data;
+  const createdAt = (options.clock ?? systemClock)();
+  const expiresAt = new Date(createdAt.getTime() + manifest.expiresInMinutes * MINUTE_MS);
+  return {
+    schemaVersion: RunApprovalSchemaVersion,
+    approvalId: (options.newId ?? randomUUID)(),
+    manifestHash: computeTargetBoundManifestHash(manifest),
+    manifest,
+    createdAt: createdAt.toISOString(),
+    expiresAt: expiresAt.toISOString(),
+    engineVersion: manifest.engineVersion,
+  };
+}
+
+export function parseTargetBoundApprovalRecord(raw: string): TargetBoundApprovalRecord {
+  let candidate: unknown;
+  try {
+    candidate = JSON.parse(raw) as unknown;
+  } catch (err) {
+    invalid(`approval is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const parsed = TargetBoundApprovalRecordSchema.safeParse(candidate);
+  if (!parsed.success) {
+    invalid('approval does not match target-bound yellow-goal/run-approval/v1', {
+      issues: parsed.error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })),
+    });
+  }
+  const record = parsed.data;
+  if (record.manifestHash !== computeTargetBoundManifestHash(record.manifest)) {
     invalid('approval manifestHash does not match its own manifest');
   }
   if (record.engineVersion !== record.manifest.engineVersion) {

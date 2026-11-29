@@ -12,13 +12,25 @@
 import { access, mkdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { errnoDetails, fsyncDirectory, isErrnoCode, parseRunApprovalRecord, refuseApproval as refuse, systemClock, writeFileExclusive } from './run-approval';
+import {
+  errnoDetails,
+  fsyncDirectory,
+  isErrnoCode,
+  parseRunApprovalRecord,
+  parseTargetBoundApprovalRecord,
+  refuseApproval as refuse,
+  systemClock,
+  writeFileExclusive,
+  type TargetBoundApprovalRecord,
+} from './run-approval';
 import { computeManifestHash, type RunManifest } from './run-manifest';
+import { computeTargetBoundManifestHash, type TargetBoundManifest } from '../target-bound/manifest';
 
 /** Tolerated clock skew for a record's `createdAt` being ahead of this host's clock. */
 const CREATED_AT_SKEW_MS = 5 * 60_000;
 
 declare const verifiedApprovalBrand: unique symbol;
+declare const verifiedTargetBoundApprovalBrand: unique symbol;
 
 /** What a verified approval hands the real run. `approvalId` is carried into `run.start`, the
  *  spend ledger, and the terminal outcome (AGX-R6). Branded: only `verifyRunApproval` produces
@@ -31,6 +43,14 @@ export type VerifiedApproval = {
   approvalPath: string;
 } & { readonly [verifiedApprovalBrand]: true };
 
+export type VerifiedTargetBoundApproval = {
+  approvalId: string;
+  manifestHash: string;
+  manifest: TargetBoundManifest;
+  expiresAt: string;
+  approvalPath: string;
+} & { readonly [verifiedTargetBoundApprovalBrand]: true };
+
 /** Where consumption markers live; tests inject a temp dir, production uses the default. */
 export type ApprovalStateOptions = { stateDir?: string };
 
@@ -38,6 +58,14 @@ export type VerifyRunApprovalInput = ApprovalStateOptions & {
   approvalPath: string | undefined;
   /** The manifest recomputed from the ACTUAL invocation — never the one stored in the approval. */
   expectedManifest: RunManifest;
+  engineVersion: string;
+  clock?: () => Date;
+};
+
+export type VerifyTargetBoundApprovalInput = ApprovalStateOptions & {
+  approvalPath: string | undefined;
+  /** The target-bound manifest recomputed from the ACTUAL invocation. */
+  expectedManifest: TargetBoundManifest;
   engineVersion: string;
   clock?: () => Date;
 };
@@ -125,13 +153,85 @@ export async function verifyRunApproval(input: VerifyRunApprovalInput): Promise<
   } as VerifiedApproval;
 }
 
+export async function verifyTargetBoundApproval(
+  input: VerifyTargetBoundApprovalInput,
+): Promise<VerifiedTargetBoundApproval> {
+  const { approvalPath } = input;
+  if (approvalPath === undefined || approvalPath === '') refuse('APPROVAL_MISSING', 'no approval path was supplied');
+
+  let raw: string;
+  try {
+    raw = await readFile(approvalPath, 'utf8');
+  } catch (err) {
+    if (isErrnoCode(err, 'ENOENT')) refuse('APPROVAL_MISSING', `approval ${approvalPath} does not exist`, { path: approvalPath });
+    refuse('APPROVAL_INVALID', `cannot read approval ${approvalPath}: ${err instanceof Error ? err.message : String(err)}`, errnoDetails(approvalPath, err));
+  }
+  const record = parseTargetBoundApprovalRecord(raw);
+  const now = (input.clock ?? systemClock)().getTime();
+
+  if (Date.parse(record.createdAt) > now + CREATED_AT_SKEW_MS) {
+    refuse('APPROVAL_INVALID', `approval createdAt ${record.createdAt} is in the future`);
+  }
+  if (record.engineVersion !== input.engineVersion) {
+    refuse('APPROVAL_ENGINE_MISMATCH', `approval was minted by engine ${record.engineVersion}, this is ${input.engineVersion}`, {
+      approved: record.engineVersion,
+      actual: input.engineVersion,
+    });
+  }
+  const expectedHash = computeTargetBoundManifestHash(input.expectedManifest);
+  if (record.manifestHash !== expectedHash) {
+    refuse('APPROVAL_HASH_MISMATCH', 'this invocation does not match the approved target-bound manifest', {
+      approved: record.manifestHash,
+      actual: expectedHash,
+    });
+  }
+  assertUnexpired(now, record.expiresAt);
+  if (await markerExists(approvalMarkerPath(record.approvalId, input))) {
+    refuse('APPROVAL_CONSUMED', `approval ${record.approvalId} was already used`, { approvalId: record.approvalId });
+  }
+  return {
+    approvalId: record.approvalId,
+    manifestHash: record.manifestHash,
+    manifest: record.manifest,
+    expiresAt: record.expiresAt,
+    approvalPath,
+  } as VerifiedTargetBoundApproval;
+}
+
+/**
+ * Validates a target-bound approval file for fresh-process `acceptance reproduce` (`TBX-R21`),
+ * verifying schema, self-hash, `requiredChecksDigest`, engineVersion, and expiry shape without
+ * rejecting consumed markers or post-run wall-clock expiry.
+ */
+export async function verifyTargetBoundApprovalForReproduce(
+  approvalPath: string | undefined,
+): Promise<TargetBoundApprovalRecord> {
+  if (approvalPath === undefined || approvalPath === '') {
+    refuse('APPROVAL_MISSING', 'no approval path was supplied');
+  }
+  let raw: string;
+  try {
+    raw = await readFile(approvalPath, 'utf8');
+  } catch (err) {
+    if (isErrnoCode(err, 'ENOENT')) {
+      refuse('APPROVAL_MISSING', `approval ${approvalPath} does not exist`, { path: approvalPath });
+    }
+    refuse(
+      'APPROVAL_INVALID',
+      `cannot read approval ${approvalPath}: ${err instanceof Error ? err.message : String(err)}`,
+      errnoDetails(approvalPath, err),
+    );
+  }
+  return parseTargetBoundApprovalRecord(raw);
+}
+
 /**
  * Consumes the approval exactly once. Call after every other refusal and before any spawn. Expiry
  * is re-checked here: other refusals run between verify and consume, and an approval that lapses
  * in that window must not be spent.
  */
 export async function consumeRunApproval(
-  verified: VerifiedApproval,
+  verified: VerifiedApproval | VerifiedTargetBoundApproval,
   options: ApprovalStateOptions & { clock?: () => Date } = {},
 ): Promise<void> {
   const now = (options.clock ?? systemClock)();

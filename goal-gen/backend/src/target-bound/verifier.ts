@@ -1,0 +1,285 @@
+/**
+ * Clean-checkout offline verifier (TBX-R18, R19).
+ *
+ * Materializes a separate clean checkout of baseSha in os.tmpdir(), guards 0-byte patches,
+ * applies candidate.patch, creates a deterministic candidate commit OID, verifies allowedPaths
+ * on the staged tree, executes requiredChecks via observeTargetBoundCheckout (bwrap --unshare-net),
+ * and produces a VS-04 decision without ever touching targetRepository.
+ */
+import path from 'node:path';
+import { MUTATED_CANDIDATE_REASON } from '../cli/acceptance-evidence';
+import type { RecorderInvocation } from '../cli/observed-fixture-decider';
+import type { ObservedCheckOutcome } from '../cli/observed-fixture-observer';
+import type { SandboxAdapter, SandboxReadOnlyMount } from '../sandbox/types';
+import {
+  buildTargetBoundGitEnv,
+  createDeterministicCandidateCommit,
+  materializeDetachedBaseCheckout,
+  runTargetBoundGit,
+  runTargetBoundGitBuffer,
+} from './checkout';
+import { isPathAllowed, type TargetBoundRequiredCheck } from './manifest';
+import {
+  computeRoMountsProvenanceDigest,
+  observeTargetBoundCheckout,
+  type TargetBoundObservationResult,
+} from './observer';
+import { assertPatchTouchesOnlyAllowedPaths } from './patch-extractor';
+
+export interface TargetBoundVerificationInput {
+  readonly targetRepository: string;
+  readonly baseSha: string;
+  readonly allowedPaths: readonly string[];
+  readonly requiredChecks: readonly TargetBoundRequiredCheck[];
+  readonly roMounts: readonly string[];
+  readonly candidatePatch: Buffer;
+  readonly sandbox: SandboxAdapter;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly extraRoBinds?: readonly SandboxReadOnlyMount[];
+  readonly safeEnv?: Readonly<Record<string, string | undefined>>;
+  readonly recorderInvoker?: (fixture: Record<string, unknown>) => Promise<RecorderInvocation>;
+}
+
+export interface TargetBoundVerificationResult {
+  readonly accepted: boolean;
+  readonly candidateTree: string;
+  readonly candidateCommit: string;
+  readonly roMountsProvenanceDigest: string;
+  readonly roMountsMutated: boolean;
+  readonly outcomes: ObservedCheckOutcome[];
+  readonly recorder: RecorderInvocation | null;
+  readonly decision: { readonly accepted: boolean; readonly reasons: string[] };
+}
+
+function decideTargetBoundObservation(observation: TargetBoundObservationResult): {
+  accepted: boolean;
+  reasons: string[];
+} {
+  const reasons: string[] = [];
+  if (observation.faults.length > 0) {
+    for (const fault of observation.faults) {
+      reasons.push(`observation-fault:${fault.code}:${fault.message}`);
+    }
+    return { accepted: false, reasons };
+  }
+  if (observation.roMountsMutated) {
+    reasons.push('roMounts-mutated-during-verification');
+  }
+  if (observation.recorder === null) {
+    reasons.push('recorder-not-invoked');
+    return { accepted: false, reasons };
+  }
+  if (observation.recorder.exit !== 0 || observation.recorder.record === undefined) {
+    reasons.push(
+      `recorder-exit:${observation.recorder.exit}:${observation.recorder.stderr.trim() || 'no record'}`,
+    );
+    return { accepted: false, reasons };
+  }
+  if (observation.recorder.record.status !== 'passed') {
+    reasons.push(`record-status:${observation.recorder.record.status}`);
+  }
+  for (const row of observation.checks) {
+    if (row.status !== 'passed') {
+      reasons.push(`check:${row.id}:${row.status}`);
+    }
+    if (row.reason === MUTATED_CANDIDATE_REASON) {
+      reasons.push(`leftover-mutation:${row.id}`);
+    }
+  }
+  if (reasons.length > 0) {
+    return { accepted: false, reasons };
+  }
+  return {
+    accepted: true,
+    reasons: ['all required checks observed passed inside offline sandbox'],
+  };
+}
+
+export async function verifyTargetBoundPatch(
+  input: TargetBoundVerificationInput,
+): Promise<TargetBoundVerificationResult> {
+  const roMountsProvenanceDigest = computeRoMountsProvenanceDigest(input.targetRepository, input.roMounts);
+  const checkout = await materializeDetachedBaseCheckout({
+    targetRepository: input.targetRepository,
+    baseSha: input.baseSha,
+    prefix: 'goal-gen-verify-',
+  });
+
+  try {
+    const checkoutGitDir = path.join(checkout.checkoutPath, '.git');
+    const applyEnv: NodeJS.ProcessEnv = buildTargetBoundGitEnv({
+      GIT_DIR: checkoutGitDir,
+      GIT_WORK_TREE: checkout.checkoutPath,
+    });
+
+    if (input.candidatePatch.length > 0) {
+      try {
+        assertPatchTouchesOnlyAllowedPaths(input.candidatePatch, input.allowedPaths);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          accepted: false,
+          candidateTree: '',
+          candidateCommit: '',
+          roMountsProvenanceDigest,
+          roMountsMutated: false,
+          outcomes: [],
+          recorder: null,
+          decision: { accepted: false, reasons: [message] },
+        };
+      }
+
+      const checkApply = runTargetBoundGitBuffer(['apply', '--binary', '--check'], checkout.checkoutPath, {
+        env: applyEnv,
+        input: input.candidatePatch,
+      });
+      if (checkApply.status !== 0) {
+        return {
+          accepted: false,
+          candidateTree: '',
+          candidateCommit: '',
+          roMountsProvenanceDigest,
+          roMountsMutated: false,
+          outcomes: [],
+          recorder: null,
+          decision: { accepted: false, reasons: ['patch-apply-failed'] },
+        };
+      }
+
+      const applyRes = runTargetBoundGitBuffer(['apply', '--binary', '--index'], checkout.checkoutPath, {
+        env: applyEnv,
+        input: input.candidatePatch,
+      });
+      if (applyRes.status !== 0) {
+        return {
+          accepted: false,
+          candidateTree: '',
+          candidateCommit: '',
+          roMountsProvenanceDigest,
+          roMountsMutated: false,
+          outcomes: [],
+          recorder: null,
+          decision: { accepted: false, reasons: ['patch-apply-failed'] },
+        };
+      }
+
+      const diffNames = runTargetBoundGit(['diff', '--cached', '--name-only', '-z', input.baseSha], checkout.checkoutPath, {
+        env: applyEnv,
+      });
+      if (diffNames.status !== 0) {
+        return {
+          accepted: false,
+          candidateTree: '',
+          candidateCommit: '',
+          roMountsProvenanceDigest,
+          roMountsMutated: false,
+          outcomes: [],
+          recorder: null,
+          decision: { accepted: false, reasons: ['patch-apply-failed'] },
+        };
+      }
+      const changedPaths = diffNames.stdout
+        .split('\0')
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+      const changedSet = new Set(changedPaths);
+
+      for (const rel of changedPaths) {
+        if (rel === '.git' || rel.startsWith('.git/') || !isPathAllowed(rel, input.allowedPaths)) {
+          return {
+            accepted: false,
+            candidateTree: '',
+            candidateCommit: '',
+            roMountsProvenanceDigest,
+            roMountsMutated: false,
+            outcomes: [],
+            recorder: null,
+            decision: { accepted: false, reasons: [`unauthorized-patch-path:${rel}`] },
+          };
+        }
+      }
+
+      const lsFiles = runTargetBoundGit(['ls-files', '-s'], checkout.checkoutPath, { env: applyEnv });
+      if (lsFiles.status !== 0) {
+        return {
+          accepted: false,
+          candidateTree: '',
+          candidateCommit: '',
+          roMountsProvenanceDigest,
+          roMountsMutated: false,
+          outcomes: [],
+          recorder: null,
+          decision: { accepted: false, reasons: ['patch-apply-failed'] },
+        };
+      }
+      for (const line of lsFiles.stdout.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed === '') continue;
+        const match = /^([0-7]{6})\s+[0-9a-f]{40}\s+\d+\t(.+)$/.exec(trimmed);
+        if (match === null) continue;
+        const [, mode, rel] = match;
+        if (rel !== undefined && changedSet.has(rel) && (mode === '120000' || mode === '160000')) {
+          return {
+            accepted: false,
+            candidateTree: '',
+            candidateCommit: '',
+            roMountsProvenanceDigest,
+            roMountsMutated: false,
+            outcomes: [],
+            recorder: null,
+            decision: { accepted: false, reasons: [`forbidden-entry-mode:${mode}:${rel}`] },
+          };
+        }
+      }
+    }
+
+    const writeTreeRes = runTargetBoundGit(['write-tree'], checkout.checkoutPath, { env: applyEnv });
+    if (writeTreeRes.status !== 0) {
+      throw new Error(`write-tree failed in verification checkout: ${writeTreeRes.stderr.trim()}`);
+    }
+    const candidateTree = writeTreeRes.stdout.trim();
+    const candidateCommit = createDeterministicCandidateCommit(
+      checkout.checkoutPath,
+      candidateTree,
+      input.baseSha,
+      checkoutGitDir,
+    );
+    const updateHeadRes = runTargetBoundGit(['update-ref', '--no-deref', 'HEAD', candidateCommit], checkout.checkoutPath, {
+      env: applyEnv,
+    });
+    if (updateHeadRes.status !== 0) {
+      throw new Error(`update-ref HEAD failed in verification checkout: ${updateHeadRes.stderr.trim()}`);
+    }
+
+    const observation = await observeTargetBoundCheckout({
+      checkoutPath: checkout.checkoutPath,
+      baseSha: input.baseSha,
+      candidateCommit,
+      candidateTree,
+      requiredChecks: input.requiredChecks,
+      roMounts: input.roMounts,
+      targetRepository: input.targetRepository,
+      sandbox: input.sandbox,
+      timeoutMs: input.timeoutMs,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      ...(input.extraRoBinds !== undefined ? { extraRoBinds: input.extraRoBinds } : {}),
+      ...(input.safeEnv !== undefined ? { safeEnv: input.safeEnv } : {}),
+      ...(input.recorderInvoker !== undefined ? { recorderInvoker: input.recorderInvoker } : {}),
+    });
+
+    const decision = decideTargetBoundObservation(observation);
+    return {
+      accepted: decision.accepted,
+      candidateTree,
+      candidateCommit,
+      roMountsProvenanceDigest: observation.roMountsProvenanceDigest,
+      roMountsMutated: observation.roMountsMutated,
+      outcomes: observation.checks,
+      recorder: observation.recorder,
+      decision,
+    };
+  } finally {
+    await checkout.cleanup().catch(() => undefined);
+  }
+}
