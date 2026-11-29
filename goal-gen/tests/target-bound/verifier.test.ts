@@ -5,7 +5,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { appendFile, chmod, mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -601,6 +601,259 @@ describe('host git metadata isolation & raw-byte measurement regressions (PR #15
     } finally {
       await checkout.cleanup();
     }
+  });
+
+  it('fails closed on symlinked engineGitDir inside checkoutPath, external symlink engineGitDir, and external symlink ancestor pointing inside checkoutPath', async () => {
+    const checkout = await materializeDetachedBaseCheckout({ targetRepository: targetRepo, baseSha });
+    try {
+      const candidateTree = runGit(checkout.checkoutPath, ['write-tree']);
+      const insideSymlink = path.join(checkout.checkoutPath, 'sym-git');
+      await symlink(checkout.baseGitDir, insideSymlink);
+
+      await expect(
+        observeTargetBoundCheckout({
+          checkoutPath: checkout.checkoutPath,
+          engineGitDir: insideSymlink,
+          baseSha,
+          candidateCommit: baseSha,
+          candidateTree,
+          requiredChecks: [{ id: 'noop', command: 'true', cwd: '.' }],
+          roMounts: [],
+          targetRepository: targetRepo,
+          sandbox: shMockSandbox(),
+          timeoutMs: 10_000,
+        }),
+      ).rejects.toThrow(/engineGitDir must be outside checkoutPath/);
+
+      const externalSymlink = path.join(tempDir, 'sym-base.git');
+      await symlink(checkout.baseGitDir, externalSymlink);
+
+      await expect(
+        observeTargetBoundCheckout({
+          checkoutPath: checkout.checkoutPath,
+          engineGitDir: externalSymlink,
+          baseSha,
+          candidateCommit: baseSha,
+          candidateTree,
+          requiredChecks: [{ id: 'noop', command: 'true', cwd: '.' }],
+          roMounts: [],
+          targetRepository: targetRepo,
+          sandbox: shMockSandbox(),
+          timeoutMs: 10_000,
+        }),
+      ).rejects.toThrow(/engineGitDir must not be a symlink/);
+
+      const innerGitDir = path.join(checkout.checkoutPath, 'inner-git');
+      await mkdir(innerGitDir, { recursive: true });
+      const externalParentSymlink = path.join(tempDir, 'sym-parent');
+      await symlink(checkout.checkoutPath, externalParentSymlink);
+
+      await expect(
+        observeTargetBoundCheckout({
+          checkoutPath: checkout.checkoutPath,
+          engineGitDir: path.join(externalParentSymlink, 'inner-git'),
+          baseSha,
+          candidateCommit: baseSha,
+          candidateTree,
+          requiredChecks: [{ id: 'noop', command: 'true', cwd: '.' }],
+          roMounts: [],
+          targetRepository: targetRepo,
+          sandbox: shMockSandbox(),
+          timeoutMs: 10_000,
+        }),
+      ).rejects.toThrow(/engineGitDir must be outside checkoutPath/);
+    } finally {
+      await checkout.cleanup();
+    }
+  });
+
+  it('fails closed on pre-existing symlinked checkout/.git (both with and without engineGitDir) and check-time .git symlink swap or removal', async () => {
+    const checkout = await materializeDetachedBaseCheckout({ targetRepository: targetRepo, baseSha });
+    try {
+      const candidateTree = runGit(checkout.checkoutPath, ['write-tree']);
+      const extGitDir = path.join(tempDir, 'ext.git');
+      await rename(path.join(checkout.checkoutPath, '.git'), extGitDir);
+      await symlink(extGitDir, path.join(checkout.checkoutPath, '.git'));
+
+      const markerRce = path.join(tempDir, 'ext-git-followed.marker');
+      await appendFile(
+        path.join(extGitDir, 'config'),
+        `\n[core]\n\tfsmonitor = printf pwned > '${markerRce.replace(/'/g, `'\\''`)}'\n`,
+        'utf8',
+      );
+
+      let launched = false;
+      const spySandbox = mockVerifierSandbox(() => {
+        launched = true;
+        return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+      });
+
+      const withEngine = await observeTargetBoundCheckout({
+        checkoutPath: checkout.checkoutPath,
+        engineGitDir: checkout.baseGitDir,
+        baseSha,
+        candidateCommit: baseSha,
+        candidateTree,
+        requiredChecks: [{ id: 'noop', command: 'true', cwd: '.' }],
+        roMounts: [],
+        targetRepository: targetRepo,
+        sandbox: spySandbox,
+        timeoutMs: 10_000,
+      });
+      expect(launched).toBe(false);
+      expect(withEngine.checks).toEqual([]);
+      expect(withEngine.faults[0]?.code).toBe('ESCAPING_SYMLINK');
+      expect(existsSync(markerRce)).toBe(false);
+
+      const withoutEngine = await observeTargetBoundCheckout({
+        checkoutPath: checkout.checkoutPath,
+        baseSha,
+        candidateCommit: baseSha,
+        candidateTree,
+        requiredChecks: [{ id: 'noop', command: 'true', cwd: '.' }],
+        roMounts: [],
+        targetRepository: targetRepo,
+        sandbox: spySandbox,
+        timeoutMs: 10_000,
+      });
+      expect(launched).toBe(false);
+      expect(withoutEngine.checks).toEqual([]);
+      expect(withoutEngine.faults[0]?.code).toBe('ESCAPING_SYMLINK');
+      expect(existsSync(markerRce)).toBe(false);
+    } finally {
+      await checkout.cleanup();
+    }
+
+    const swapDotGitSandbox = mockVerifierSandbox(async (profile) => {
+      await rm(path.join(profile.checkoutPath, '.git'), { recursive: true, force: true });
+      await symlink('/etc', path.join(profile.checkoutPath, '.git'));
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+    const swapRes = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'swap-git-symlink', command: 'true', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch,
+      sandbox: swapDotGitSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(swapRes.accepted).toBe(false);
+    expect(swapRes.outcomes[0]).toMatchObject({
+      status: 'blocked',
+      reason: MUTATED_CANDIDATE_REASON,
+      postCheckTree: undefined,
+    });
+
+    const deleteDotGitSandbox = mockVerifierSandbox(async (profile) => {
+      await rm(path.join(profile.checkoutPath, '.git'), { recursive: true, force: true });
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+    const delRes = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'delete-git', command: 'true', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch,
+      sandbox: deleteDotGitSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(delRes.accepted).toBe(false);
+    expect(delRes.outcomes[0]).toMatchObject({
+      status: 'blocked',
+      reason: MUTATED_CANDIDATE_REASON,
+      postCheckTree: undefined,
+    });
+  });
+
+  it('detects and rejects chained escaping symlinks and symlink loops while permitting contained chained symlinks', async () => {
+    const chainRepo = path.join(tempDir, 'chain-repo');
+    await mkdir(path.join(chainRepo, 'src'), { recursive: true });
+    await writeFile(path.join(chainRepo, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+    await symlink('..', path.join(chainRepo, 'src', 'up'));
+    await symlink('up/..', path.join(chainRepo, 'src', 'chain'));
+    runGit(chainRepo, ['init', '-q']);
+    runGit(chainRepo, ['add', '-A']);
+    runGit(chainRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'chain-init']);
+    const chainSha = runGit(chainRepo, ['rev-parse', 'HEAD']);
+
+    const chainRes = await verifyTargetBoundPatch({
+      targetRepository: chainRepo,
+      baseSha: chainSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'chain', command: 'true', cwd: '.' }],
+      roMounts: [],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(chainRes.accepted).toBe(false);
+    expect(chainRes.decision.reasons.some((r) => r.includes('ESCAPING_SYMLINK') && r.includes('src/chain'))).toBe(true);
+
+    const checkTimeChainSandbox = mockVerifierSandbox(async (profile) => {
+      await symlink('..', path.join(profile.checkoutPath, 'src', 'up'));
+      await symlink('up/..', path.join(profile.checkoutPath, 'src', 'chain'));
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+    const checkTimeChainRes = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'check-time-chain', command: 'true', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch,
+      sandbox: checkTimeChainSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(checkTimeChainRes.accepted).toBe(false);
+    expect(checkTimeChainRes.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+
+    const loopRepo = path.join(tempDir, 'loop-repo');
+    await mkdir(path.join(loopRepo, 'src'), { recursive: true });
+    await writeFile(path.join(loopRepo, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+    await symlink('loop2', path.join(loopRepo, 'src', 'loop1'));
+    await symlink('loop1', path.join(loopRepo, 'src', 'loop2'));
+    runGit(loopRepo, ['init', '-q']);
+    runGit(loopRepo, ['add', '-A']);
+    runGit(loopRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'loop-init']);
+    const loopSha = runGit(loopRepo, ['rev-parse', 'HEAD']);
+
+    const loopRes = await verifyTargetBoundPatch({
+      targetRepository: loopRepo,
+      baseSha: loopSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'loop', command: 'true', cwd: '.' }],
+      roMounts: [],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(loopRes.accepted).toBe(false);
+    expect(loopRes.decision.reasons.some((r) => r.includes('ESCAPING_SYMLINK'))).toBe(true);
+
+    const safeChainRepo = path.join(tempDir, 'safe-chain-repo');
+    await mkdir(path.join(safeChainRepo, 'src'), { recursive: true });
+    await writeFile(path.join(safeChainRepo, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+    await symlink('.', path.join(safeChainRepo, 'src', 'dirlink'));
+    await symlink('dirlink/index.ts', path.join(safeChainRepo, 'src', 'ok'));
+    runGit(safeChainRepo, ['init', '-q']);
+    runGit(safeChainRepo, ['add', '-A']);
+    runGit(safeChainRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'safe-chain']);
+    const safeChainSha = runGit(safeChainRepo, ['rev-parse', 'HEAD']);
+
+    const safeRes = await verifyTargetBoundPatch({
+      targetRepository: safeChainRepo,
+      baseSha: safeChainSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'safe-chain', command: 'test -f src/ok', cwd: '.' }],
+      roMounts: [],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(safeRes.accepted).toBe(true);
   });
 });
 

@@ -41,6 +41,7 @@ import { RECORDER_OUTPUT_LIMIT, runBoundedArgv } from '../cli/observed-fixture-c
 import type { RecorderInvocation } from '../cli/observed-fixture-decider';
 import type { ObservationFault, ObservedCheckOutcome } from '../cli/observed-fixture-observer';
 import { recorderRepresentable } from '../cli/observed-fixture-command';
+import { isErrnoCode } from '../cli/run-approval';
 import type { SandboxAdapter, SandboxReadOnlyMount, SandboxResult } from '../sandbox/types';
 import { buildTargetBoundGitEnv, runTargetBoundGit } from './checkout';
 import { isSameOrInside } from '../cli/run-manifest';
@@ -211,18 +212,151 @@ function findNestedGitExcludingRoMounts(repo: string, roMounts: readonly string[
   return found;
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
+function isSymlinkTargetEscaping(canonRoot: string, symlinkFullPath: string): boolean {
+  let initialTarget: string;
+  try {
+    initialTarget = readlinkSync(symlinkFullPath);
+  } catch {
+    return true;
+  }
+  if (initialTarget === '' || initialTarget.includes('\0') || path.isAbsolute(initialTarget)) {
+    return true;
+  }
+
+  let current = path.dirname(symlinkFullPath);
+  if (!isSameOrInside(current, canonRoot)) {
+    return true;
+  }
+
+  const queue = initialTarget.split('/');
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === '' || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      if (current === path.parse(current).root) {
+        return true;
+      }
+      current = path.dirname(current);
+      if (!isSameOrInside(current, canonRoot)) {
+        return true;
+      }
+      continue;
+    }
+
+    const next = path.join(current, seg);
+    if (!isSameOrInside(next, canonRoot)) {
+      return true;
+    }
+
+    let st: Stats;
+    try {
+      st = lstatSync(next);
+    } catch (err) {
+      if (isErrnoCode(err, 'ENOENT')) {
+        current = next;
+        continue;
+      }
+      return true;
+    }
+
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) {
+        return true;
+      }
+      let subTarget: string;
+      try {
+        subTarget = readlinkSync(next);
+      } catch {
+        return true;
+      }
+      if (subTarget === '' || subTarget.includes('\0') || path.isAbsolute(subTarget)) {
+        return true;
+      }
+      queue.unshift(...subTarget.split('/'));
+      continue;
+    }
+
+    if (st.isDirectory()) {
+      current = next;
+      continue;
+    }
+
+    if (queue.some((rest) => rest !== '' && rest !== '.')) {
+      return true;
+    }
+    current = next;
+  }
+
+  return !isSameOrInside(current, canonRoot);
+}
+
 function findEscapingSymlinksExcludingRoMounts(repo: string, roMounts: readonly string[]): string[] {
   const found: string[] = [];
-  const root = path.resolve(repo);
-  walkRepoExcludingRoMounts(repo, repo, roMounts, (full, _name, relPosix, stat) => {
+  const canonRoot = realpathSync(repo);
+  walkRepoExcludingRoMounts(canonRoot, canonRoot, roMounts, (full, _name, relPosix, stat) => {
     if (!stat.isSymbolicLink()) return;
-    const resolved = path.resolve(path.dirname(full), readlinkSync(full));
-    const relative = path.relative(root, resolved);
-    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    if (isSymlinkTargetEscaping(canonRoot, full)) {
       found.push(relPosix);
     }
   });
   return found;
+}
+
+function validateRootDotGit(canonCheckout: string): ObservationFault | undefined {
+  const dotGitPath = path.join(canonCheckout, '.git');
+  let st: Stats;
+  try {
+    st = lstatSync(dotGitPath);
+  } catch (err) {
+    return {
+      code: 'INVALID_GIT_DIR',
+      message: `checkout .git is missing or unreadable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (st.isSymbolicLink()) {
+    return {
+      code: 'ESCAPING_SYMLINK',
+      message: 'checkout .git must be a directory, not a symlink',
+    };
+  }
+  if (!st.isDirectory()) {
+    return {
+      code: 'INVALID_GIT_DIR',
+      message: 'checkout .git is not a directory',
+    };
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(dotGitPath, DIRECTORY_NOFOLLOW_FLAGS);
+    const held = fstatSync(fd);
+    if (!held.isDirectory() || held.dev !== st.dev || held.ino !== st.ino) {
+      return {
+        code: 'INVALID_GIT_DIR',
+        message: 'checkout .git changed during validation',
+      };
+    }
+  } catch (err) {
+    return {
+      code: 'INVALID_GIT_DIR',
+      message: `checkout .git could not be opened safely: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // already closed
+      }
+    }
+  }
+  return undefined;
 }
 
 function isGitlinkDirectoryClean(canonCheckout: string, gitlinkRel: string): boolean {
@@ -279,6 +413,9 @@ function submoduleExtraPaths(
 }
 
 function realIndexDirty(repo: string): boolean {
+  if (validateRootDotGit(repo) !== undefined) {
+    return true;
+  }
   const cached = runTargetBoundGit(
     ['-C', repo, 'diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv'],
     repo,
@@ -292,7 +429,10 @@ function collectPreconditionFaultsExcludingRoMounts(
   trackedGitlinks: ReadonlyMap<string, Buffer>,
 ): ObservationFault[] {
   const faults: ObservationFault[] = [];
-  if (realIndexDirty(repo)) {
+  const rootGitFault = validateRootDotGit(repo);
+  if (rootGitFault !== undefined) {
+    faults.push(rootGitFault);
+  } else if (realIndexDirty(repo)) {
     faults.push({ code: 'REAL_INDEX_DIRTY', message: 'real index is not clean before observation' });
   }
   const empty = findEmptyDirsExcludingRoMounts(repo, roMounts, trackedGitlinks);
@@ -319,6 +459,7 @@ function leftoverMutationReasonExcludingRoMounts(
   roMounts: readonly string[],
   trackedGitlinks: ReadonlyMap<string, Buffer>,
 ): string | undefined {
+  if (validateRootDotGit(repo) !== undefined) return MUTATED_CANDIDATE_REASON;
   if (findEmptyDirsExcludingRoMounts(repo, roMounts, trackedGitlinks).length > 0) return MUTATED_CANDIDATE_REASON;
   if (findNestedGitExcludingRoMounts(repo, roMounts).length > 0) return MUTATED_CANDIDATE_REASON;
   if (findEscapingSymlinksExcludingRoMounts(repo, roMounts).length > 0) return MUTATED_CANDIDATE_REASON;
@@ -514,6 +655,24 @@ function measureTreeExcludingRoMounts(
     const held = fstatSync(rootFd);
     if (!held.isDirectory()) {
       throw new Error(`checkoutPath is not a directory: ${repo}`);
+    }
+    const dotGitPath = path.join(pathThroughFd(rootFd, repo), '.git');
+    const dotGitStat = lstatSync(dotGitPath);
+    if (dotGitStat.isSymbolicLink() || !dotGitStat.isDirectory()) {
+      throw new Error('checkout .git must be a directory');
+    }
+    const dotGitFd = openSync(dotGitPath, DIRECTORY_NOFOLLOW_FLAGS);
+    try {
+      const dotGitHeld = fstatSync(dotGitFd);
+      if (!dotGitHeld.isDirectory() || dotGitHeld.dev !== dotGitStat.dev || dotGitHeld.ino !== dotGitStat.ino) {
+        throw new Error('checkout .git changed during tree measurement');
+      }
+    } finally {
+      try {
+        closeSync(dotGitFd);
+      } catch {
+        // already closed
+      }
     }
     const rootTree = hashDirectoryTree(rootFd, repo, '', roMounts, trackedRoMounts, trackedGitlinks);
     if (rootTree === undefined) {
@@ -781,12 +940,20 @@ export async function observeTargetBoundCheckout(
 ): Promise<TargetBoundObservationResult> {
   const roMounts = [...new Set(input.roMounts.map(normalizeRoMountPath))].sort();
   const canonRepo = realpathSync(input.targetRepository);
-  const canonCheckout = realpathSync(input.checkoutPath);
+  const rawCheckout = path.resolve(input.checkoutPath);
+  const canonCheckout = realpathSync(rawCheckout);
 
   let metaGitDir: string;
   let metaCwd: string;
   if (input.engineGitDir !== undefined) {
-    const canonEngineGitDir = realpathSync(input.engineGitDir);
+    const rawEngineGitDir = path.resolve(input.engineGitDir);
+    if (isSameOrInside(rawEngineGitDir, canonCheckout) || isSameOrInside(rawEngineGitDir, rawCheckout)) {
+      throw new Error(`engineGitDir must be outside checkoutPath: ${rawEngineGitDir}`);
+    }
+    if (lstatSync(rawEngineGitDir).isSymbolicLink()) {
+      throw new Error(`engineGitDir must not be a symlink: ${rawEngineGitDir}`);
+    }
+    const canonEngineGitDir = realpathSync(rawEngineGitDir);
     if (!statSync(canonEngineGitDir).isDirectory()) {
       throw new Error(`engineGitDir is not a directory: ${canonEngineGitDir}`);
     }
@@ -801,6 +968,19 @@ export async function observeTargetBoundCheckout(
   }
 
   const preRoMountsDigest = computeRoMountsProvenanceDigest(canonRepo, roMounts);
+  const rootGitFault = validateRootDotGit(canonCheckout);
+  if (rootGitFault !== undefined) {
+    return {
+      baseRevision: input.baseSha,
+      candidateCommit: input.candidateCommit,
+      candidateTree: input.candidateTree,
+      roMountsProvenanceDigest: preRoMountsDigest,
+      roMountsMutated: false,
+      checks: [],
+      faults: [rootGitFault],
+      recorder: null,
+    };
+  }
   const { trackedRoMounts, trackedGitlinks } = readCommitTreeMetadata(
     metaGitDir,
     metaCwd,

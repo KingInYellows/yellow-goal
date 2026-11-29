@@ -442,4 +442,58 @@ describe('filtered candidate.patch extractor (TBX-R16, R17)', () => {
       }
     }
   });
+
+  it('matches Git S_IXUSR (0o100) for executable bits: produces empty patch for unmodified 0o610 file while emitting 100755 for 0o700', async () => {
+    const modeRepo = path.join(tempDir, 'mode-repo');
+    await mkdir(path.join(modeRepo, 'src'), { recursive: true });
+    await writeFile(path.join(modeRepo, 'src', 'gexec.txt'), 'group-exec\n', 'utf8');
+    await chmod(path.join(modeRepo, 'src', 'gexec.txt'), 0o610);
+    runGit(modeRepo, ['init', '-q']);
+    runGit(modeRepo, ['add', '-A']);
+    runGit(modeRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'mode-init']);
+    const modeSha = runGit(modeRepo, ['rev-parse', 'HEAD']);
+
+    const noopCheckout = await materializeDetachedBaseCheckout({ targetRepository: modeRepo, baseSha: modeSha });
+    try {
+      await chmod(path.join(noopCheckout.checkoutPath, 'src', 'gexec.txt'), 0o610);
+      const noopRes = extractFilteredCandidatePatch({
+        checkoutPath: noopCheckout.checkoutPath,
+        baseGitDir: noopCheckout.baseGitDir,
+        baseSha: modeSha,
+        allowedPaths: ['src/**'],
+      });
+      expect(noopRes.ok).toBe(true);
+      if (!noopRes.ok) throw new Error('expected ok extraction');
+      expect(noopRes.patch.length).toBe(0);
+      expect(noopRes.changedAllowedPaths).toEqual([]);
+    } finally {
+      await noopCheckout.cleanup();
+    }
+
+    const editCheckout = await materializeDetachedBaseCheckout({ targetRepository: modeRepo, baseSha: modeSha });
+    try {
+      await writeFile(path.join(editCheckout.checkoutPath, 'src', 'new-gexec.txt'), 'new-610\n', 'utf8');
+      await chmod(path.join(editCheckout.checkoutPath, 'src', 'new-gexec.txt'), 0o610);
+      await writeFile(path.join(editCheckout.checkoutPath, 'src', 'uexec.sh'), '#!/bin/sh\nexit 0\n', 'utf8');
+      await chmod(path.join(editCheckout.checkoutPath, 'src', 'uexec.sh'), 0o700);
+      await chmod(path.join(editCheckout.checkoutPath, 'src', 'gexec.txt'), 0o700);
+
+      const res = extractFilteredCandidatePatch({
+        checkoutPath: editCheckout.checkoutPath,
+        baseGitDir: editCheckout.baseGitDir,
+        baseSha: modeSha,
+        allowedPaths: ['src/**'],
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error('expected ok extraction');
+      expect(res.changedAllowedPaths).toEqual(['src/gexec.txt', 'src/new-gexec.txt', 'src/uexec.sh']);
+
+      const patchText = res.patch.toString('utf8');
+      expect(patchText).toContain('diff --git a/src/new-gexec.txt b/src/new-gexec.txt\nnew file mode 100644');
+      expect(patchText).toContain('diff --git a/src/uexec.sh b/src/uexec.sh\nnew file mode 100755');
+      expect(patchText).toContain('diff --git a/src/gexec.txt b/src/gexec.txt\nold mode 100644\nnew mode 100755');
+    } finally {
+      await editCheckout.cleanup();
+    }
+  });
 });

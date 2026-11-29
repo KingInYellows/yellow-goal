@@ -162,7 +162,7 @@ function readAllowedEntry(
     }
     const bytes = readBoundedBuffer(fd, maxBytes);
     if (bytes === undefined) return { kind: 'unsafe', entry: 'oversize' };
-    const mode = (held.mode & 0o111) !== 0 ? '100755' : '100644';
+    const mode = (held.mode & 0o100) !== 0 ? '100755' : '100644';
     return { kind: 'file', bytes, mode };
   } catch (err) {
     if (isErrnoCode(err, 'ENOENT')) return { kind: 'missing' };
