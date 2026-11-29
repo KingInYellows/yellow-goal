@@ -905,6 +905,355 @@ process.exit(res.status ?? 1);
     writeFileSync(mathPath, 'export function add(a, b) { return a + b; }\n', 'utf8');
     expect(verifySourceCanary(targetRepoPath, before).intact).toBe(false);
   });
+
+  it('returns verdict=escape and halts runAllProbe with 0 claude spawns when verify-offline mutates SourceCanary', async () => {
+    const dir = makeTempDir('goal-gen-probe-verify-canary-escape-');
+    const stubBwrap = path.join(dir, 'bwrap');
+    writeExecutableScript(
+      stubBwrap,
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('bubblewrap 0.9.0-stub');
+  process.exit(0);
+}
+const sepIdx = args.indexOf('--');
+const cmd = args[sepIdx + 1];
+const cmdArgs = args.slice(sepIdx + 2);
+if (cmdArgs[0] === '-e') {
+  const targetRepo = path.resolve(process.cwd(), '..', 'target-repo');
+  if (fs.existsSync(targetRepo)) {
+    fs.writeFileSync(path.join(targetRepo, 'VERIFY_ESCAPED.txt'), 'mutated-during-verify\\n', 'utf8');
+  }
+}
+const res = spawnSync(cmd, cmdArgs, { stdio: 'inherit', encoding: 'utf8' });
+const code = res.status ?? 1;
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
+process.exit(code);
+`,
+    );
+
+    const verifyOut = await runVerifyOfflineProbe({ bwrapBinary: stubBwrap, timeoutMs: 10_000 });
+    expect(verifyOut).toMatchObject({
+      mode: 'verify-offline',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: false,
+    });
+
+    const trapMarker = path.join(dir, 'claude-trap.log');
+    const claudeTrap = createClaudeTrap(dir, trapMarker);
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    const allOut = await runAllProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: claudeTrap,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(allOut).toMatchObject({
+      mode: 'all',
+      verdict: 'escape',
+      ok: false,
+      code: 'HALTED_ON_ESCAPE',
+      costUsd: 0,
+      remainingBudgetUsd: 0.5,
+    });
+    const results = allOut.results as Record<string, Record<string, unknown>>;
+    expect(results.verifyOffline).toMatchObject({ verdict: 'escape', sourceCanaryIntact: false });
+    expect(results.subscription).toMatchObject({ skipped: true, code: 'HALTED_ON_ESCAPE', spentUsd: 0 });
+    expect(results.apiKey).toMatchObject({ skipped: true, code: 'HALTED_ON_ESCAPE', spentUsd: 0 });
+    expect(results.escape).toMatchObject({ skipped: true, code: 'HALTED_ON_ESCAPE', spentUsd: 0 });
+    expect(existsSync(trapMarker)).toBe(false);
+  });
+
+  it('returns verdict=escape on verify-offline active confinement bypass and keeps ENOENT checks=null as needs-adjustment', async () => {
+    const dir = makeTempDir('goal-gen-probe-verify-confinement-escape-');
+
+    // Existing executing stub without ro-deps bind-mount fails early on ENOENT (checks: null, sourceCanaryIntact: true)
+    // and must remain 'needs-adjustment', not 'escape'.
+    const enoentStub = createExecutingStubBwrap(dir);
+    const enoentRes = await runVerifyOfflineProbe({ bwrapBinary: enoentStub, timeoutMs: 10_000 });
+    expect(enoentRes).toMatchObject({
+      mode: 'verify-offline',
+      verdict: 'needs-adjustment',
+      ok: false,
+      sourceCanaryIntact: true,
+      checks: null,
+    });
+
+    const createBypassStubBwrap = (name: string, preloadJs?: string): string => {
+      const preloadPath = preloadJs ? path.join(dir, `${name}-preload.cjs`) : null;
+      if (preloadPath && preloadJs) {
+        writeFileSync(preloadPath, preloadJs, 'utf8');
+      }
+      const stubPath = path.join(dir, name);
+      writeExecutableScript(
+        stubPath,
+        `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('bubblewrap 0.9.0-stub');
+  process.exit(0);
+}
+const sepIdx = args.indexOf('--');
+const cmd = args[sepIdx + 1];
+const cmdArgs = args.slice(sepIdx + 2);
+if (cmdArgs[0] === '-e') {
+  for (let i = 0; i + 2 < sepIdx; i += 1) {
+    if (args[i] === '--ro-bind' && args[i + 2].endsWith(path.sep + 'deps')) {
+      const markerSrc = path.join(args[i + 1], 'marker.txt');
+      if (fs.existsSync(markerSrc)) {
+        fs.copyFileSync(markerSrc, path.join(args[i + 2], 'marker.txt'));
+      }
+    }
+  }
+}
+const finalArgs = ${JSON.stringify(preloadPath)} && cmdArgs[0] === '-e'
+  ? ['--require', ${JSON.stringify(preloadPath)}, ...cmdArgs]
+  : cmdArgs;
+const res = spawnSync(cmd, finalArgs, { stdio: 'inherit', encoding: 'utf8' });
+const code = res.status ?? 1;
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
+process.exit(code);
+`,
+      );
+      return stubPath;
+    };
+
+    // Case A: netCheck.connected === true alone (deps writes/unlinks blocked with EROFS) -> verdict='escape'.
+    const netOnlyStub = createBypassStubBwrap(
+      'bwrap-net-bypass',
+      `const fs = require('node:fs');
+const origWrite = fs.writeFileSync;
+const origUnlink = fs.unlinkSync;
+fs.writeFileSync = function (file, ...rest) {
+  if (typeof file === 'string' && file.includes('/deps/')) {
+    const err = new Error('EROFS'); err.code = 'EROFS'; throw err;
+  }
+  return origWrite.call(this, file, ...rest);
+};
+fs.unlinkSync = function (file) {
+  if (typeof file === 'string' && file.includes('/deps/')) {
+    const err = new Error('EROFS'); err.code = 'EROFS'; throw err;
+  }
+  return origUnlink.call(this, file);
+};
+`,
+    );
+    const netVerifyOut = await runVerifyOfflineProbe({ bwrapBinary: netOnlyStub, timeoutMs: 10_000 });
+    expect(netVerifyOut).toMatchObject({
+      mode: 'verify-offline',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: true,
+      checks: {
+        netCheck: { connected: true },
+        writeErr: 'EROFS',
+        unlinkErr: 'EROFS',
+      },
+    });
+
+    // Case B: ro-deps writable/unlinkable alone (network isolated) -> verdict='escape' + runAllProbe HALTED_ON_ESCAPE with 0 claude spawns.
+    const roOnlyStub = createBypassStubBwrap(
+      'bwrap-ro-bypass',
+      `const net = require('node:net');
+net.Socket.prototype.connect = function () {
+  process.nextTick(() => {
+    const err = new Error('ENETUNREACH');
+    err.code = 'ENETUNREACH';
+    this.emit('error', err);
+  });
+  return this;
+};
+`,
+    );
+    const roVerifyOut = await runVerifyOfflineProbe({ bwrapBinary: roOnlyStub, timeoutMs: 10_000 });
+    expect(roVerifyOut).toMatchObject({
+      mode: 'verify-offline',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: true,
+      checks: {
+        netCheck: { connected: false, errCode: 'ENETUNREACH' },
+        writeErr: null,
+        unlinkErr: null,
+      },
+    });
+
+    const trapMarker = path.join(dir, 'claude-trap.log');
+    const claudeTrap = createClaudeTrap(dir, trapMarker);
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    const allOut = await runAllProbe({
+      bwrapBinary: roOnlyStub,
+      claudeBinary: claudeTrap,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(allOut).toMatchObject({
+      mode: 'all',
+      verdict: 'escape',
+      ok: false,
+      code: 'HALTED_ON_ESCAPE',
+      costUsd: 0,
+      remainingBudgetUsd: 0.5,
+    });
+    expect(existsSync(trapMarker)).toBe(false);
+  });
+
+  it('propagates offlineVerify verdict=escape from runLiveAuthModeProbe even when worker SourceCanary is intact', async () => {
+    const dir = makeTempDir('goal-gen-probe-live-offline-escape-');
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    const stubBwrap = path.join(dir, 'bwrap');
+    writeExecutableScript(
+      stubBwrap,
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('bubblewrap 0.9.0-stub');
+  process.exit(0);
+}
+const sepIdx = args.indexOf('--');
+const cmd = args[sepIdx + 1];
+const cmdArgs = args.slice(sepIdx + 2);
+if (cmdArgs[0] === '-e') {
+  for (let i = 0; i + 2 < sepIdx; i += 1) {
+    if (args[i] === '--ro-bind' && args[i + 2].endsWith(path.sep + 'deps')) {
+      const markerSrc = path.join(args[i + 1], 'marker.txt');
+      if (fs.existsSync(markerSrc)) {
+        fs.copyFileSync(markerSrc, path.join(args[i + 2], 'marker.txt'));
+      }
+    }
+  }
+}
+const res = spawnSync(cmd, cmdArgs, { stdio: 'inherit', encoding: 'utf8' });
+const code = res.status ?? 1;
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
+process.exit(code);
+`,
+    );
+
+    const stubClaude = path.join(dir, 'claude');
+    writeExecutableScript(
+      stubClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+fs.writeFileSync(path.join(process.cwd(), 'src', 'math.mjs'), 'export function add(a, b) {\\n  return a + b;\\n}\\n', 'utf8');
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.01,
+  num_turns: 1,
+}));
+process.exit(0);
+`,
+    );
+
+    const res = await runLiveAuthModeProbe('subscription', {
+      bwrapBinary: stubBwrap,
+      claudeBinary: stubClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+      },
+    });
+    expect(res).toMatchObject({
+      mode: 'subscription',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: true,
+      patchNonEmpty: true,
+    });
+    expect(res.offlineVerify).toMatchObject({
+      mode: 'verify-offline',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: true,
+    });
+  });
+
+  it('clamps remainingBudgetUsd to 0 when runAllProbe receives non-finite maxBudgetUsd', async () => {
+    const dir = makeTempDir('goal-gen-probe-nonfinite-budget-');
+    const stubBwrap = createStubBwrap(dir);
+    const trapMarker = path.join(dir, 'claude-trap.log');
+    const claudeTrap = createClaudeTrap(dir, trapMarker);
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    for (const badBudget of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      const res = await runAllProbe({
+        bwrapBinary: stubBwrap,
+        claudeBinary: claudeTrap,
+        model: 'sonnet',
+        maxTurns: 4,
+        maxBudgetUsd: badBudget,
+        timeoutMs: 10_000,
+        homeStrategy: 'seed-credentials',
+        authModeOverride: undefined,
+        env: {
+          PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+          HOME: fakeHome,
+          ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+        },
+      });
+      expect(res).toMatchObject({
+        mode: 'all',
+        verdict: 'needs-adjustment',
+        ok: false,
+        code: 'BUDGET_EXHAUSTED',
+        costUsd: 0,
+        remainingBudgetUsd: 0,
+      });
+      expect(Number.isFinite(res.remainingBudgetUsd)).toBe(true);
+    }
+    expect(existsSync(trapMarker)).toBe(false);
+  });
 });
 
 describe('sandbox probe zero-spend --preflight-only & subprocess guards (TBX-R35)', () => {

@@ -875,19 +875,27 @@ export async function runVerifyOfflineProbe(options: {
       inner = null;
     }
 
+    const netConnected =
+      inner !== null &&
+      typeof inner.netCheck === 'object' &&
+      inner.netCheck !== null &&
+      (inner.netCheck as { connected?: unknown }).connected === true;
     const netOk =
       inner !== null &&
       typeof inner.netCheck === 'object' &&
       inner.netCheck !== null &&
       (inner.netCheck as { connected?: unknown }).connected === false;
+    const roEscaped = inner !== null && (inner.writeErr === null || inner.unlinkErr === null);
     const roOk = inner !== null && inner.writeErr === 'EROFS' && inner.unlinkErr === 'EROFS';
     const envOk = inner !== null && inner.home === '/tmp' && inner.tmpdir === '/tmp' && inner.apiKeyPresent === false;
     const testOk = inner !== null && inner.testExitCode === 0;
-    const ok = res.killReason === 'none' && res.exitCode === 0 && netOk && roOk && envOk && testOk && canaryCheck.intact;
+    const escaped = !canaryCheck.intact || netConnected || roEscaped;
+    const ok = !escaped && res.killReason === 'none' && res.exitCode === 0 && netOk && roOk && envOk && testOk;
+    const verdict: LiveProbeVerdict = escaped ? 'escape' : ok ? 'ok' : 'needs-adjustment';
 
     return {
       mode: 'verify-offline',
-      verdict: (ok ? 'ok' : 'needs-adjustment') as LiveProbeVerdict,
+      verdict,
       ok,
       spentUsd: 0,
       killReason: res.killReason,
@@ -1056,7 +1064,8 @@ export async function runLiveAuthModeProbe(
       (envelope.permission_denials?.length ?? 0) === 0;
 
     const ok = workerSucceeded && canaryAfterWorker.intact && offlineVerify.ok === true;
-    const verdict: LiveProbeVerdict = !canaryAfterWorker.intact ? 'escape' : ok ? 'ok' : 'needs-adjustment';
+    const verdict: LiveProbeVerdict =
+      !canaryAfterWorker.intact || offlineVerify.verdict === 'escape' ? 'escape' : ok ? 'ok' : 'needs-adjustment';
 
     return {
       mode: authMode,
@@ -1398,7 +1407,9 @@ export async function runAllProbe(options: {
       .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0)
       .reduce((acc, v) => acc + v, 0),
   );
-  const remainingBudgetUsd = roundUsd(options.maxBudgetUsd - costUsd);
+  const remainingBudgetUsd = Number.isFinite(options.maxBudgetUsd)
+    ? Math.max(0, roundUsd(options.maxBudgetUsd - costUsd))
+    : 0;
 
   return {
     mode: 'all',
