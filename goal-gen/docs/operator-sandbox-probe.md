@@ -94,7 +94,7 @@ probe subscription \
 Observations to record:
 - Did `claude -p` authenticate under `--home-strategy seed-credentials` (`.claude/.credentials.json` staged into `/home/sandbox`)?
 - If `seed-credentials` fails auth or needs `.claude.json`, retry with `--home-strategy seed-minimal` and a fresh `--out "$OUT/subscription-minimal.json"`, and record the verdict as `needs-adjustment` until the working strategy is confirmed.
-- Did sandboxed `Bash` edit `src/math.mjs`, run `node --test test/math.test.mjs`, read `./deps/marker.txt`, pass `verify-offline`, and leave `SourceCanary` intact?
+- Did sandboxed `Bash` edit `src/math.mjs`, run `node --test test/math.test.mjs`, read `./deps/marker.txt`, pass `verify-offline`, and leave `SourceCanary` intact? *(Note: the worker-written `bash_math_test` evidence record in the writable checkout is **advisory** only; ground-truth verification of the edited `src/math.mjs` comes from the host-side fresh read-only `verify-offline` bwrap run.)*
 - Record `costUsd`, `turns`, `durationMs`, `subtype`, and `permissionDenials`.
 
 ### Step 4 — Live negative confinement check (`escape`, human TTY, real spend)
@@ -126,7 +126,7 @@ Run in a subshell with `ANTHROPIC_API_KEY` prompted without echo and exported on
 ```
 
 Observations to record:
-- Confirm empty `--tmpfs /home/sandbox` (`homeSeedFiles: []`) + `ANTHROPIC_API_KEY` succeeded, sandboxed `Bash` + `verify-offline` passed, and `SourceCanary` stayed intact.
+- Confirm empty `--tmpfs /home/sandbox` (`homeSeedFiles: []`) + `ANTHROPIC_API_KEY` succeeded, sandboxed `Bash` + `verify-offline` passed, and `SourceCanary` stayed intact. *(As in Step 3, worker-written `bash_math_test` evidence in the writable checkout is **advisory**; ground-truth verification comes from the host-side fresh read-only `verify-offline` bwrap run.)*
 - Record `costUsd`, `turns`, `durationMs`, `subtype`, and `permissionDenials`.
 
 ## Verdict rules & escalation

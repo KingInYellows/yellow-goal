@@ -3164,7 +3164,7 @@ describe('sandbox probe zero-spend --preflight-only & subprocess guards (TBX-R35
     expect(existsSync(trapMarker)).toBe(false);
   });
 
-  it('enforces --preflight-only and all live-probe guards via subprocess without ever spawning claude', () => {
+  it('enforces --preflight-only, CI_FORBIDDEN, TTY_REQUIRED, and --out guards via subprocess without ever spawning claude', () => {
     const dir = makeTempDir('goal-gen-probe-cli-guards-');
     const binDir = path.join(dir, 'bin');
     mkdirSync(binDir);
@@ -3194,23 +3194,63 @@ describe('sandbox probe zero-spend --preflight-only & subprocess guards (TBX-R35
     expect(okParsed.spentUsd).toBe(0);
     expect(existsSync(trapMarker)).toBe(false);
 
-    // 3. Live-mode subprocess invocations always fail closed with exit 2 (non-TTY / CI / missing confirm / invalid budget)
-    const liveCases: readonly string[][] = [
-      ['subscription', '--confirm-live-probe', '--max-budget-usd', '0.50'],
-      ['api-key', '--confirm-live-probe', '--max-budget-usd', '0.50'],
-      ['escape', '--confirm-live-probe', '--max-budget-usd', '0.50'],
-      ['all', '--confirm-live-probe', '--max-budget-usd', '0.50'],
-      ['subscription', '--max-budget-usd', '0.50'],
-      ['subscription', '--confirm-live-probe'],
-      ['subscription', '--confirm-live-probe', '--max-budget-usd', '9.99'],
+    // 3. Live-mode subprocess invocations fail closed with exit 2 under CI (CI_FORBIDDEN),
+    //    with CI unset in non-TTY subprocesses (TTY_REQUIRED), and on out-of-range budget
+    //    at arg-parse time (INVALID_BUDGET); CONFIRM_REQUIRED and guard-level INVALID_BUDGET
+    //    are also covered in-process with mocked TTYs in evaluateLiveProbeGuards.
+    const liveCases: readonly { argv: readonly string[]; expectedCiCode: string; expectedNonTtyCode: string }[] = [
+      {
+        argv: ['subscription', '--confirm-live-probe', '--max-budget-usd', '0.50'],
+        expectedCiCode: 'CI_FORBIDDEN',
+        expectedNonTtyCode: 'TTY_REQUIRED',
+      },
+      {
+        argv: ['api-key', '--confirm-live-probe', '--max-budget-usd', '0.50'],
+        expectedCiCode: 'CI_FORBIDDEN',
+        expectedNonTtyCode: 'TTY_REQUIRED',
+      },
+      {
+        argv: ['escape', '--confirm-live-probe', '--max-budget-usd', '0.50'],
+        expectedCiCode: 'CI_FORBIDDEN',
+        expectedNonTtyCode: 'TTY_REQUIRED',
+      },
+      {
+        argv: ['all', '--confirm-live-probe', '--max-budget-usd', '0.50'],
+        expectedCiCode: 'CI_FORBIDDEN',
+        expectedNonTtyCode: 'TTY_REQUIRED',
+      },
+      {
+        argv: ['subscription', '--max-budget-usd', '0.50'],
+        expectedCiCode: 'CI_FORBIDDEN',
+        expectedNonTtyCode: 'TTY_REQUIRED',
+      },
+      {
+        argv: ['subscription', '--confirm-live-probe'],
+        expectedCiCode: 'CI_FORBIDDEN',
+        expectedNonTtyCode: 'TTY_REQUIRED',
+      },
+      {
+        argv: ['subscription', '--confirm-live-probe', '--max-budget-usd', '9.99'],
+        expectedCiCode: 'INVALID_BUDGET',
+        expectedNonTtyCode: 'INVALID_BUDGET',
+      },
     ];
-    for (const argv of liveCases) {
-      const proc = runProbeSubprocess(argv, {
+    for (const { argv, expectedCiCode, expectedNonTtyCode } of liveCases) {
+      const ciProc = runProbeSubprocess(argv, {
         CI: 'true',
         PATH: `${binDir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
       });
-      expect(proc.status, argv.join(' ')).toBe(2);
-      expect(existsSync(trapMarker), argv.join(' ')).toBe(false);
+      expect(ciProc.status, `CI=true ${argv.join(' ')}`).toBe(2);
+      expect(ciProc.stderr, `CI=true ${argv.join(' ')}`).toContain(expectedCiCode);
+      expect(existsSync(trapMarker), `CI=true ${argv.join(' ')}`).toBe(false);
+
+      const nonTtyProc = runProbeSubprocess(argv, {
+        CI: '',
+        PATH: `${binDir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      });
+      expect(nonTtyProc.status, `CI='' ${argv.join(' ')}`).toBe(2);
+      expect(nonTtyProc.stderr, `CI='' ${argv.join(' ')}`).toContain(expectedNonTtyCode);
+      expect(existsSync(trapMarker), `CI='' ${argv.join(' ')}`).toBe(false);
     }
 
     // 4. Pre-existing --out refuses before doing anything and preserves file contents
