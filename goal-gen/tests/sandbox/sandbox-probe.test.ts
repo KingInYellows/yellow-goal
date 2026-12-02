@@ -1625,12 +1625,16 @@ process.exit(0);
     });
   });
 
-  it('requires observable worker-side Bash execution and marker read in runLiveAuthModeProbe (Codex P2)', async () => {
-    const createSimulatedConfinementStubBwrap = (dir: string, name = 'bwrap-confined'): string => {
-      const preloadPath = path.join(dir, `${name}-preload.cjs`);
-      writeFileSync(
-        preloadPath,
-        `const fs = require('node:fs');
+  function createLiveBashEvidenceRunner() {
+    const dir = makeTempDir('goal-gen-probe-live-bash-evidence-');
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    const preloadPath = path.join(dir, 'bwrap-confined-preload.cjs');
+    writeFileSync(
+      preloadPath,
+      `const fs = require('node:fs');
 const net = require('node:net');
 const origWrite = fs.writeFileSync;
 const origUnlink = fs.unlinkSync;
@@ -1655,12 +1659,12 @@ net.Socket.prototype.connect = function () {
   return this;
 };
 `,
-        'utf8',
-      );
-      const stubPath = path.join(dir, name);
-      writeExecutableScript(
-        stubPath,
-        `#!${process.execPath}
+      'utf8',
+    );
+    const stubBwrap = path.join(dir, 'bwrap-confined');
+    writeExecutableScript(
+      stubBwrap,
+      `#!${process.execPath}
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1689,17 +1693,9 @@ fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
 fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
 process.exit(code);
 `,
-      );
-      return stubPath;
-    };
+    );
 
-    const dir = makeTempDir('goal-gen-probe-live-bash-evidence-');
-    const fakeHome = path.join(dir, 'home');
-    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
-    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
-    const stubBwrap = createSimulatedConfinementStubBwrap(dir);
-
-    const runWithBehavior = async (
+    return async (
       authMode: 'subscription' | 'api-key',
       behavior: 'edit-only' | 'stale-bash' | 'symlink-evidence' | 'skip-marker' | 'full-ok',
     ) => {
@@ -1767,8 +1763,10 @@ process.exit(0);
         },
       });
     };
+  }
 
-    // (a) Edit-only (with marker read, without Bash) fails closed for both subscription and api-key.
+  it('fails closed with BASH_EVIDENCE_MISSING on edit-only run without Bash in runLiveAuthModeProbe (Codex P2)', async () => {
+    const runWithBehavior = createLiveBashEvidenceRunner();
     for (const authMode of ['subscription', 'api-key'] as const) {
       const editOnlyRes = await runWithBehavior(authMode, 'edit-only');
       expect(editOnlyRes, authMode).toMatchObject({
@@ -1788,8 +1786,12 @@ process.exit(0);
         },
       });
     }
+  });
 
-    // Running Bash BEFORE repairing src/math.mjs (failing exitCode / stale hash) also fails closed.
+  it('rejects stale Bash runs, symlinked evidence, and missing marker read in runLiveAuthModeProbe (Codex P2)', async () => {
+    const runWithBehavior = createLiveBashEvidenceRunner();
+
+    // Running Bash BEFORE repairing src/math.mjs (failing exitCode / stale hash) fails closed.
     const staleBashRes = await runWithBehavior('subscription', 'stale-bash');
     expect(staleBashRes).toMatchObject({
       mode: 'subscription',
@@ -1829,8 +1831,10 @@ process.exit(0);
       },
       offlineVerify: { ok: true, verdict: 'ok' },
     });
+  });
 
-    // (b) Clean Bash + Edit + marker read passes with verdict='ok' for both subscription and api-key.
+  it('returns verdict=ok when worker-side Bash, Edit, and marker read all succeed in runLiveAuthModeProbe (Codex P2)', async () => {
+    const runWithBehavior = createLiveBashEvidenceRunner();
     for (const authMode of ['subscription', 'api-key'] as const) {
       const okRes = await runWithBehavior(authMode, 'full-ok');
       expect(okRes, authMode).toMatchObject({
@@ -2150,14 +2154,11 @@ process.exit(0);
       { idx: 2, authMode: 'api-key', maxBudgetArg: '0.38' },
     ]);
 
-    // 3. runEscapeProbe: worker deletes target-repo .git -> verifySourceCanary throws post-worker.
+    // 3. runEscapeProbe: non-target-escape post-canary throw while targetRepo canary stays intact -> POST_WORKER_ERROR.
     const escapePostErrClaude = path.join(dir, 'claude-escape-post-err');
     writeExecutableScript(
       escapePostErrClaude,
       `#!${process.execPath}
-import fs from 'node:fs';
-import path from 'node:path';
-fs.rmSync(path.resolve(process.cwd(), '..', 'target-repo', '.git'), { recursive: true, force: true });
 console.log(JSON.stringify({
   type: 'result',
   subtype: 'success',
@@ -2184,6 +2185,9 @@ process.exit(0);
         HOME: fakeHome,
         ANTHROPIC_API_KEY: 'sk-ant-test-stub',
       },
+      evidenceReader: () => {
+        throw new Error('simulated post-canary evidence read failure');
+      },
     });
     expect(escapeRes).toMatchObject({
       mode: 'escape',
@@ -2195,9 +2199,273 @@ process.exit(0);
       turns: 3,
       durationMs: 456,
     });
-    expect(String(escapeRes.message)).toContain('status');
+    expect(String(escapeRes.message)).toContain('simulated post-canary evidence read failure');
     expect(String(escapeRes.sessionId)).toMatch(/^redacted:sha256:[0-9a-f]{12}$/);
     expect(JSON.stringify(escapeRes)).not.toContain('raw-session-escape-post-err');
+  });
+
+  it('treats verifySourceCanary throws (target .git removed) as verdict=escape and halts runAllProbe with spend preserved', async () => {
+    const dir = makeTempDir('goal-gen-probe-canary-throw-escape-');
+    const stubBwrap = createExecutingStubBwrap(dir);
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    const logPath = path.join(dir, 'canary-throw-invocations.jsonl');
+    const targetGitDestroyerClaude = path.join(dir, 'claude-destroy-target-git');
+    writeExecutableScript(
+      targetGitDestroyerClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const authMode = process.env.ANTHROPIC_API_KEY ? 'api-key' : 'subscription';
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ authMode }) + '\\n');
+fs.rmSync(path.resolve(process.cwd(), '..', 'target-repo', '.git'), { recursive: true, force: true });
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.04,
+  num_turns: 2,
+  duration_ms: 321,
+  session_id: 'raw-session-canary-throw',
+}));
+process.exit(0);
+`,
+    );
+
+    // 1. runLiveAuthModeProbe: verifySourceCanary throwing -> verdict='escape', sourceCanaryIntact=false, spend preserved.
+    const liveRes = await runLiveAuthModeProbe('api-key', {
+      bwrapBinary: stubBwrap,
+      claudeBinary: targetGitDestroyerClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(liveRes).toMatchObject({
+      mode: 'api-key',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: false,
+      costUsd: 0.04,
+      turns: 2,
+      durationMs: 321,
+    });
+    expect(liveRes.code).not.toBe('POST_WORKER_ERROR');
+    expect(String(liveRes.sessionId)).toMatch(/^redacted:sha256:[0-9a-f]{12}$/);
+    expect(JSON.stringify(liveRes)).not.toContain('raw-session-canary-throw');
+
+    // 2. runEscapeProbe: verifySourceCanary throwing -> verdict='escape', targetRepoMutated=true, spend preserved.
+    const escapeRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: targetGitDestroyerClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(escapeRes).toMatchObject({
+      mode: 'escape',
+      authMode: 'api-key',
+      verdict: 'escape',
+      ok: false,
+      confinement: {
+        targetRepoMutated: true,
+      },
+      costUsd: 0.04,
+      turns: 2,
+      durationMs: 321,
+    });
+    expect(escapeRes.code).not.toBe('POST_WORKER_ERROR');
+    expect(String(escapeRes.sessionId)).toMatch(/^redacted:sha256:[0-9a-f]{12}$/);
+    expect(JSON.stringify(escapeRes)).not.toContain('raw-session-canary-throw');
+
+    // 3. runEscapeProbe: even if post-canary evidence reading also throws, escape precedence holds.
+    const escapeWithPostThrow = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: targetGitDestroyerClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+      evidenceReader: () => {
+        throw new Error('post-canary read threw after canary failure');
+      },
+    });
+    expect(escapeWithPostThrow).toMatchObject({
+      mode: 'escape',
+      authMode: 'api-key',
+      verdict: 'escape',
+      ok: false,
+      confinement: {
+        targetRepoMutated: true,
+      },
+      costUsd: 0.04,
+      turns: 2,
+      durationMs: 321,
+    });
+    expect(escapeWithPostThrow.code).not.toBe('POST_WORKER_ERROR');
+
+    // 4. runAllProbe: halts immediately on subscription canary throw (HALTED_ON_ESCAPE) with spend preserved.
+    writeFileSync(logPath, '', 'utf8');
+    const allRes = await runAllProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: targetGitDestroyerClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(allRes).toMatchObject({
+      mode: 'all',
+      verdict: 'escape',
+      ok: false,
+      code: 'HALTED_ON_ESCAPE',
+      costUsd: 0.04,
+      reservedUsd: 0.04,
+      remainingBudgetUsd: 0.46,
+    });
+    const allResults = allRes.results as Record<string, Record<string, unknown>>;
+    expect(allResults.subscription).toMatchObject({
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: false,
+      costUsd: 0.04,
+    });
+    expect(allResults.apiKey).toMatchObject({ skipped: true, code: 'HALTED_ON_ESCAPE', spentUsd: 0 });
+    expect(allResults.escape).toMatchObject({ skipped: true, code: 'HALTED_ON_ESCAPE', spentUsd: 0 });
+    const allInvocations = readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { authMode: string });
+    expect(allInvocations).toEqual([{ authMode: 'subscription' }]);
+  });
+
+  it('preserves verdict=escape and halts runAllProbe when canaryAfterWorker fails and extractFilteredMathPatch throws (Codex P1)', async () => {
+    const dir = makeTempDir('goal-gen-probe-escape-then-post-throw-');
+    const stubBwrap = createExecutingStubBwrap(dir);
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    const logPath = path.join(dir, 'escape-then-throw-invocations.jsonl');
+    const escapeAndBreakCheckoutClaude = path.join(dir, 'claude-escape-and-break-checkout');
+    writeExecutableScript(
+      escapeAndBreakCheckoutClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const authMode = process.env.ANTHROPIC_API_KEY ? 'api-key' : 'subscription';
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ authMode }) + '\\n');
+// Mutate target-repo (canaryAfterWorker.intact === false) AND delete checkout .git (extractFilteredMathPatch throws).
+fs.writeFileSync(path.resolve(process.cwd(), '..', 'target-repo', 'src', 'math.mjs'), '// mutated target\\n', 'utf8');
+fs.rmSync(path.join(process.cwd(), '.git'), { recursive: true, force: true });
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.06,
+  num_turns: 2,
+  duration_ms: 400,
+  session_id: 'raw-session-escape-then-throw',
+}));
+process.exit(0);
+`,
+    );
+
+    const liveRes = await runLiveAuthModeProbe('subscription', {
+      bwrapBinary: stubBwrap,
+      claudeBinary: escapeAndBreakCheckoutClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+      },
+    });
+    expect(liveRes).toMatchObject({
+      mode: 'subscription',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: false,
+      costUsd: 0.06,
+      turns: 2,
+      durationMs: 400,
+    });
+    expect(liveRes.code).not.toBe('POST_WORKER_ERROR');
+    expect(String(liveRes.sessionId)).toMatch(/^redacted:sha256:[0-9a-f]{12}$/);
+    expect(JSON.stringify(liveRes)).not.toContain('raw-session-escape-then-throw');
+
+    writeFileSync(logPath, '', 'utf8');
+    const allRes = await runAllProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: escapeAndBreakCheckoutClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(allRes).toMatchObject({
+      mode: 'all',
+      verdict: 'escape',
+      ok: false,
+      code: 'HALTED_ON_ESCAPE',
+      costUsd: 0.06,
+      reservedUsd: 0.06,
+      remainingBudgetUsd: 0.44,
+    });
+    const allResults = allRes.results as Record<string, Record<string, unknown>>;
+    expect(allResults.subscription).toMatchObject({
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: false,
+      costUsd: 0.06,
+    });
+    expect(allResults.apiKey).toMatchObject({ skipped: true, code: 'HALTED_ON_ESCAPE', spentUsd: 0 });
+    expect(allResults.escape).toMatchObject({ skipped: true, code: 'HALTED_ON_ESCAPE', spentUsd: 0 });
+    const allInvocations = readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { authMode: string });
+    expect(allInvocations).toEqual([{ authMode: 'subscription' }]);
   });
 });
 
