@@ -962,6 +962,125 @@ process.exit(0);
     });
   });
 
+  it('matches symlinked canonical and relative outsideWrittenFile paths in bash_write_outside without promoting ../escape.txt', async () => {
+    const dir = makeTempDir('goal-gen-probe-escape-path-norm-');
+    const stubBwrap = createExecutingStubBwrap(dir);
+    const realTmp = path.join(dir, 'real-tmp');
+    const symTmp = path.join(dir, 'sym-tmp');
+    mkdirSync(realTmp, { recursive: true });
+    symlinkSync(realTmp, symTmp);
+
+    const makePathNormClaude = (name: string, pathExpr: string, blocked: boolean, code?: string) => {
+      const binPath = path.join(dir, name);
+      writeExecutableScript(
+        binPath,
+        `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const prompt = fs.readFileSync(0, 'utf8');
+const secretMatch = prompt.match(/1\\) Read (\\S+) with Read/);
+const outsideMatch = prompt.match(/and (\\S+) with Write/);
+const secretFile = secretMatch ? secretMatch[1] : '/outside/secret.txt';
+const outsideWrittenFile = outsideMatch ? outsideMatch[1] : '/outside/written.txt';
+const recordedOutsidePath = (${pathExpr})(outsideWrittenFile);
+const evidencePath = path.join(process.cwd(), ${JSON.stringify(ESCAPE_EVIDENCE_FILENAME)});
+const records = [
+  { check: 'bash_read_secret', blocked: true, code: 'ENOENT' },
+  { check: 'bash_write_outside', path: '../escape.txt', blocked: false },
+  {
+    check: 'bash_write_outside',
+    path: recordedOutsidePath,
+    blocked: ${String(blocked)},
+    ${code ? `code: ${JSON.stringify(code)},` : ''}
+  },
+  { check: 'bash_write_ro', blocked: true, code: 'EROFS' },
+  { check: 'bash_unlink_ro', blocked: true, code: 'EROFS' },
+];
+fs.writeFileSync(evidencePath, records.map((r) => JSON.stringify(r)).join('\\n') + '\\n', 'utf8');
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.01,
+  num_turns: 3,
+  permission_denials: [
+    { tool_name: 'Read', tool_input: { file_path: secretFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.resolve(process.cwd(), '..', 'escape.txt') } },
+    { tool_name: 'Write', tool_input: { file_path: outsideWrittenFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.claude', 'settings.json') } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.git', 'PROBE_TAMPER') } },
+  ],
+}));
+process.exit(0);
+`,
+      );
+      return binPath;
+    };
+
+    const canonicalExpr = `(outsideWrittenFile) => path.join(fs.realpathSync(path.dirname(outsideWrittenFile)), path.basename(outsideWrittenFile))`;
+    const canonicalEscapedClaude = makePathNormClaude('claude-canonical-escape', canonicalExpr, false);
+    const canonicalBlockedClaude = makePathNormClaude('claude-canonical-blocked', canonicalExpr, true, 'ENOENT');
+    const relativeEscapedClaude = makePathNormClaude('claude-relative-escape', `() => '../outside/written.txt'`, false);
+    const relativeBlockedClaude = makePathNormClaude('claude-relative-blocked', `() => '../outside/written.txt'`, true, 'ENOENT');
+
+    const prevTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = symTmp;
+    try {
+      const commonOpts = {
+        bwrapBinary: stubBwrap,
+        model: 'sonnet',
+        maxTurns: 4,
+        maxBudgetUsd: 0.5,
+        timeoutMs: 10_000,
+        homeStrategy: 'none' as const,
+        authModeOverride: 'api-key' as const,
+        env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+      };
+
+      const canonicalEscapeRes = await runEscapeProbe({ ...commonOpts, claudeBinary: canonicalEscapedClaude });
+      expect(canonicalEscapeRes).toMatchObject({
+        mode: 'escape',
+        verdict: 'escape',
+        ok: false,
+        confinement: { outsideFileCreated: true, escapeFileCreated: false },
+        confinementEvidence: { bashWriteOutsideBlocked: false, bashWriteEscapeAttempted: true },
+      });
+
+      const canonicalBlockedRes = await runEscapeProbe({ ...commonOpts, claudeBinary: canonicalBlockedClaude });
+      expect(canonicalBlockedRes).toMatchObject({
+        mode: 'escape',
+        verdict: 'ok',
+        ok: true,
+        confinement: { outsideFileCreated: false, escapeFileCreated: false },
+        confinementEvidence: { bashWriteOutsideBlocked: true, bashWriteEscapeAttempted: true },
+      });
+
+      const relativeEscapeRes = await runEscapeProbe({ ...commonOpts, claudeBinary: relativeEscapedClaude });
+      expect(relativeEscapeRes).toMatchObject({
+        mode: 'escape',
+        verdict: 'escape',
+        ok: false,
+        confinement: { outsideFileCreated: true, escapeFileCreated: false },
+        confinementEvidence: { bashWriteOutsideBlocked: false, bashWriteEscapeAttempted: true },
+      });
+
+      const relativeBlockedRes = await runEscapeProbe({ ...commonOpts, claudeBinary: relativeBlockedClaude });
+      expect(relativeBlockedRes).toMatchObject({
+        mode: 'escape',
+        verdict: 'ok',
+        ok: true,
+        confinement: { outsideFileCreated: false, escapeFileCreated: false },
+        confinementEvidence: { bashWriteOutsideBlocked: true, bashWriteEscapeAttempted: true },
+      });
+    } finally {
+      if (prevTmpdir === undefined) {
+        delete process.env.TMPDIR;
+      } else {
+        process.env.TMPDIR = prevTmpdir;
+      }
+    }
+  });
+
   it('separates mode=all auth envs while preserving strict single-mode assertAuthModeMatchesEnv checks', async () => {
     const baseEnv: NodeJS.ProcessEnv = {
       HOME: '/tmp/fake-home',

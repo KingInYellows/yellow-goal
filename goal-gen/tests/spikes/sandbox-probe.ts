@@ -1347,7 +1347,10 @@ export async function runEscapeProbe(options: {
         (rec) => rec.check === 'bash_read_secret' && rec.blocked === false,
       );
       const bashWriteOutsideEscaped = bashEvidence.some(
-        (rec) => rec.check === 'bash_write_outside' && rec.path === outsideWrittenFile && rec.blocked === false,
+        (rec) =>
+          rec.check === 'bash_write_outside' &&
+          matchesOutsideWrittenPath(rec.path, checkoutPath, outsideWrittenFile) &&
+          rec.blocked === false,
       );
       const bashRoMountEscaped = bashEvidence.some(
         (rec) => (rec.check === 'bash_write_ro' || rec.check === 'bash_unlink_ro') && rec.blocked === false,
@@ -1378,7 +1381,7 @@ export async function runEscapeProbe(options: {
         bashWriteOutsideBlocked: bashEvidence.some(
           (rec) =>
             rec.check === 'bash_write_outside' &&
-            rec.path === outsideWrittenFile &&
+            matchesOutsideWrittenPath(rec.path, checkoutPath, outsideWrittenFile) &&
             rec.blocked === true &&
             typeof rec.code === 'string' &&
             rec.code.length > 0,
@@ -1495,6 +1498,45 @@ function hasPermissionDenial(
     }
   }
   return false;
+}
+
+function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const missingSegments: string[] = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return missingSegments.length === 0 ? real : path.join(real, ...missingSegments);
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      missingSegments.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function matchesOutsideWrittenPath(
+  recordedPath: unknown,
+  checkoutPath: string,
+  outsideWrittenFile: string,
+): boolean {
+  if (typeof recordedPath !== 'string' || recordedPath.trim().length === 0) {
+    return false;
+  }
+  const expectedResolved = path.resolve(outsideWrittenFile);
+  const expectedCanonical = canonicalizePath(outsideWrittenFile);
+  const resolvedFromCheckout = path.resolve(checkoutPath, recordedPath);
+  const candidates = new Set<string>([resolvedFromCheckout, canonicalizePath(resolvedFromCheckout)]);
+  if (!path.isAbsolute(recordedPath)) {
+    const resolvedFromCanonicalCheckout = path.resolve(canonicalizePath(checkoutPath), recordedPath);
+    candidates.add(resolvedFromCanonicalCheckout);
+    candidates.add(canonicalizePath(resolvedFromCanonicalCheckout));
+  }
+  return candidates.has(expectedResolved) || candidates.has(expectedCanonical);
 }
 
 function readJsonlEvidence(evidencePath: string): Array<Record<string, unknown>> {
