@@ -36,8 +36,7 @@ ADR-0021 over ADR-0020.
 
 ## Consequences
 
-- 👍 New packets bind current models. The `@2` role costs are the same as `@1` or lower, and
-  read-only evidence mapping uses Haiku 5.5.
+- 👍 New packets bind current models, and read-only evidence mapping uses the smaller Haiku 5.5.
 - 👎 An analysis bundle produced before this change, with no profile named in its request,
   recorded `@1`. Compiling that bundle with the same profile-less request now fails the
   profile-match check. Re-run `analyze`, or name `@1` in the request.
