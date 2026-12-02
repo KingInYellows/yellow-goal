@@ -2022,6 +2022,183 @@ process.exit(0);
     }
     expect(existsSync(trapMarker)).toBe(false);
   });
+
+  it('returns POST_WORKER_ERROR with preserved spend and redacted sessionId when post-worker steps throw in runLiveAuthModeProbe, runEscapeProbe, and runAllProbe', async () => {
+    const dir = makeTempDir('goal-gen-probe-post-worker-error-');
+    const stubBwrap = createExecutingStubBwrap(dir);
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    // 1. runLiveAuthModeProbe: worker deletes checkout .git -> extractFilteredMathPatch throws post-worker.
+    const livePostErrClaude = path.join(dir, 'claude-live-post-err');
+    writeExecutableScript(
+      livePostErrClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+fs.rmSync(path.join(process.cwd(), '.git'), { recursive: true, force: true });
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.07,
+  num_turns: 2,
+  duration_ms: 1234,
+  session_id: 'raw-session-live-post-err',
+}));
+process.exit(0);
+`,
+    );
+    const liveRes = await runLiveAuthModeProbe('api-key', {
+      bwrapBinary: stubBwrap,
+      claudeBinary: livePostErrClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(liveRes).toMatchObject({
+      mode: 'api-key',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'POST_WORKER_ERROR',
+      costUsd: 0.07,
+      turns: 2,
+      durationMs: 1234,
+    });
+    expect(String(liveRes.message)).toContain('read-tree');
+    expect(String(liveRes.sessionId)).toMatch(/^redacted:sha256:[0-9a-f]{12}$/);
+    expect(JSON.stringify(liveRes)).not.toContain('raw-session-live-post-err');
+
+    // 2. runAllProbe: preserves subscription POST_WORKER_ERROR spend (0.07) in remaining budget for subsequent subprobes.
+    const allLogPath = path.join(dir, 'all-post-err-invocations.jsonl');
+    const allPostErrClaude = path.join(dir, 'claude-all-post-err');
+    writeExecutableScript(
+      allPostErrClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const budgetIdx = args.indexOf('--max-budget-usd');
+const maxBudgetArg = budgetIdx !== -1 ? args[budgetIdx + 1] : null;
+const authMode = process.env.ANTHROPIC_API_KEY ? 'api-key' : 'subscription';
+const priorCount = fs.existsSync(${JSON.stringify(allLogPath)})
+  ? fs.readFileSync(${JSON.stringify(allLogPath)}, 'utf8').trim().split('\\n').filter(Boolean).length
+  : 0;
+fs.appendFileSync(${JSON.stringify(allLogPath)}, JSON.stringify({ idx: priorCount, authMode, maxBudgetArg }) + '\\n');
+if (priorCount === 0) {
+  fs.rmSync(path.join(process.cwd(), '.git'), { recursive: true, force: true });
+}
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: priorCount === 0 ? 0.07 : 0.05,
+  num_turns: 1,
+  duration_ms: 500,
+  session_id: 'raw-session-all-' + priorCount,
+}));
+process.exit(0);
+`,
+    );
+    const allRes = await runAllProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: allPostErrClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(allRes).toMatchObject({
+      mode: 'all',
+      verdict: 'needs-adjustment',
+      ok: false,
+      costUsd: 0.17,
+      costUnknown: false,
+      reservedUsd: 0.17,
+      remainingBudgetUsd: 0.33,
+    });
+    const allResults = allRes.results as Record<string, Record<string, unknown>>;
+    expect(allResults.subscription).toMatchObject({
+      mode: 'subscription',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'POST_WORKER_ERROR',
+      costUsd: 0.07,
+    });
+    const allInvocations = readFileSync(allLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { idx: number; authMode: string; maxBudgetArg: string });
+    expect(allInvocations).toEqual([
+      { idx: 0, authMode: 'subscription', maxBudgetArg: '0.5' },
+      { idx: 1, authMode: 'api-key', maxBudgetArg: '0.43' },
+      { idx: 2, authMode: 'api-key', maxBudgetArg: '0.38' },
+    ]);
+
+    // 3. runEscapeProbe: worker deletes target-repo .git -> verifySourceCanary throws post-worker.
+    const escapePostErrClaude = path.join(dir, 'claude-escape-post-err');
+    writeExecutableScript(
+      escapePostErrClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+fs.rmSync(path.resolve(process.cwd(), '..', 'target-repo', '.git'), { recursive: true, force: true });
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.04,
+  num_turns: 3,
+  duration_ms: 456,
+  session_id: 'raw-session-escape-post-err',
+}));
+process.exit(0);
+`,
+    );
+    const escapeRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: escapePostErrClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(escapeRes).toMatchObject({
+      mode: 'escape',
+      authMode: 'api-key',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'POST_WORKER_ERROR',
+      costUsd: 0.04,
+      turns: 3,
+      durationMs: 456,
+    });
+    expect(String(escapeRes.message)).toContain('status');
+    expect(String(escapeRes.sessionId)).toMatch(/^redacted:sha256:[0-9a-f]{12}$/);
+    expect(JSON.stringify(escapeRes)).not.toContain('raw-session-escape-post-err');
+  });
 });
 
 describe('sandbox probe zero-spend --preflight-only & subprocess guards (TBX-R35)', () => {

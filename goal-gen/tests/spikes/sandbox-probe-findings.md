@@ -66,7 +66,7 @@
 - `--unshare-net` socket connection refused (`connected: false`): _pending_
 - Stripped credentials (`ANTHROPIC_API_KEY` unset, `HOME=/tmp`, `TMPDIR=/tmp`): _pending_
 - `roMounts` `MS_RDONLY` (`EROFS` on write & unlink): _pending_
-- `tsc` / `vitest` cache or `TMPDIR` mount observations under `--unshare-net`: _TBD_
+- `TMPDIR=/tmp` / `roMounts` observations under `--unshare-net` (zero-dependency `node --test` fixture; `tsc` / `vitest` cache against real `node_modules` deferred to `GOAL-70` / `GOAL-73`): _TBD_
 
 ## 6. Decisions for Shell 04 (`GOAL-70`)
 
@@ -76,4 +76,4 @@
 - Default `perActionUsd`: _TBD_
 - Default `actionTimeoutMs`: _TBD_
 - Default `runWallClockMs`: _TBD_
-- Any required `extraRoBinds` / cache / `TMPDIR` settings for `tsc` and `vitest` under `--unshare-net`: _TBD_
+- Any required `extraRoBinds` / cache / `TMPDIR` follow-up for `GOAL-70` / `GOAL-73` (`tsc` and `vitest` against real `node_modules` under `--unshare-net`): _TBD_

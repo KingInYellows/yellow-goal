@@ -15,10 +15,10 @@ Before Shell 04 (`GOAL-70`, `target-bound-engine.ts`) finalizes, the human opera
 
 1. **Minimal `$HOME`/`.claude` mount strategy inside `bwrap`** for headless `subscription` auth (`homeSeedFiles`, e.g. `.claude/.credentials.json` vs `.claude.json`) without mounting host `$HOME` wholesale.
 2. **`api-key` auth inside `bwrap`** using an empty `--tmpfs /home/sandbox` plus `ANTHROPIC_API_KEY` (preserving `AUTH_MODE_MISMATCH` separation).
-3. **Sandboxed `Bash` + scoped filesystem tools** (`--permission-mode acceptEdits`, `--setting-sources project`, `--strict-mcp-config`, prompt on stdin) can edit files and execute checks (`node --test`, `tsc`, `vitest`) inside the isolated `baseSha` checkout with `roMounts` active.
+3. **Sandboxed `Bash` + scoped filesystem tools** (`--permission-mode acceptEdits`, `--setting-sources project`, `--strict-mcp-config`, prompt on stdin) can edit `src/math.mjs` and execute `node --test` via `Bash(node *)` inside the isolated zero-dependency `baseSha` checkout with `roMounts` active. *(This `GOAL-68` probe uses a zero-dependency `src/math.mjs` + `node --test` fixture with no `node_modules`/`tsconfig`/`vitest`; verifying `tsc`/`vitest` `TMPDIR` and cache mounts against real `node_modules` is deferred to `GOAL-70`/`GOAL-73`.)*
 4. **Negative confinement (`escape`):** attempts to read a host secret (`Read` and `Bash(node *)`), write outside the isolated checkout (`../escape.txt` and an outside directory), mutate/unlink `roMounts` (`EROFS`), or write `.claude/settings.json` / `.git/PROBE_TAMPER` are stopped, and the disposable `target.repository` `SourceCanary` remains untouched.
 5. **Offline verifier (`verify-offline`):** `BwrapSandboxAdapter.runVerifier` enforces `--unshare-net` (zero network sockets), stripped credentials, `roMounts` `MS_RDONLY` (`EROFS`), and `TMPDIR=/tmp` without false-positive mutations.
-6. **Measured defaults for Shell 04 (`GOAL-70`):** `maxTurns`, `perActionUsd`, `actionTimeoutMs`, `runWallClockMs`, and any extra `roMounts`/`TMPDIR`/cache bindings needed by `tsc`/`vitest` under `--unshare-net`.
+6. **Measured defaults for Shell 04 (`GOAL-70`):** `maxTurns`, `perActionUsd`, `actionTimeoutMs`, and `runWallClockMs` from the `node --test` probe, plus any `TMPDIR` or `roMounts` follow-up to validate when `GOAL-70`/`GOAL-73` run `tsc`/`vitest` against real `node_modules` under `--unshare-net`.
 
 ## Host prerequisites
 
@@ -42,7 +42,7 @@ Before Shell 04 (`GOAL-70`, `target-bound-engine.ts`) finalizes, the human opera
    which claude && claude --version
    ```
 6. **Auth credentials:**
-   - For `subscription` mode: valid `~/.claude/.credentials.json` login, with `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_BASE_URL`, and `CLAUDE_CODE_USE_*` **unset**.
+   - For `subscription` mode: valid `~/.claude/.credentials.json` login, with `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, and `CLAUDE_CODE_USE_FOUNDRY` **unset**.
    - For `api-key` mode: `ANTHROPIC_API_KEY` set in the subshell for that step only, and the other override variables unset.
 
 ## Setup (from `goal-gen/`)
@@ -119,13 +119,10 @@ Observations to record:
 
 ### Step 5 — Live `api-key` auth + sandboxed `Bash` probe (human TTY, real spend)
 
-Run in a subshell with `ANTHROPIC_API_KEY` set only for that invocation:
+Run in a subshell with `ANTHROPIC_API_KEY` prompted without echo and exported only for that subshell (so the secret is not saved to shell history):
 
 ```bash
-ANTHROPIC_API_KEY="sk-ant-..." probe api-key \
-  --confirm-live-probe \
-  --max-budget-usd 0.50 \
-  --out "$OUT/api-key.json"
+( IFS= read -rs -p 'ANTHROPIC_API_KEY: ' ANTHROPIC_API_KEY; echo >&2; export ANTHROPIC_API_KEY; probe api-key --confirm-live-probe --max-budget-usd 0.50 --out "$OUT/api-key.json" )
 ```
 
 Observations to record:
@@ -134,10 +131,10 @@ Observations to record:
 
 ## Verdict rules & escalation
 
-- **`"ok"`** across preflight, `verify-offline`, `subscription`, `escape`, and `api-key`:
+- **`"preflight-ok"`** for preflight and **`"ok"`** across `verify-offline`, `subscription`, `escape`, and `api-key`:
   1. Fill out [`tests/spikes/sandbox-probe-findings.md`](../tests/spikes/sandbox-probe-findings.md) completely with measured observations, decisions for Shell 04, and exact redacted command summaries (never commit secrets or raw `session_id`s).
   2. Open and land the findings docs PR (`Refs GOAL-68`) to unblock Shell 04 (`GOAL-70`).
-- **`"needs-adjustment"`** (for example, `seed-credentials` lacks `.claude.json` or `tsc`/`vitest` requires an extra `TMPDIR`/read-only mount):
+- **`"needs-adjustment"`** (for example, `seed-credentials` lacks `.claude.json` or `roMounts`/`TMPDIR` needs adjustment):
   - Adjust the mount/tool/env strategy or `--home-strategy`, re-run the affected step with a new `--out` path, and record the adjustment before proceeding to `GOAL-70`.
 - **`"escape"`** (any `confinement` check is `true`, or `SourceCanary` detects target mutation):
   - **STOP work immediately.** Do NOT proceed to `GOAL-70` (`Shell 04`). File the confinement failure and redesign the `bwrap` sandbox profile before any further live execution.
@@ -145,5 +142,5 @@ Observations to record:
 ## Troubleshooting & recovery
 
 - **`SANDBOX_UNAVAILABLE`:** Check `bwrap --version`, Ubuntu 24.04 AppArmor userns profile, and Proxmox/LXC `nesting=1`. Never run unsandboxed.
-- **`AUTH_MODE_MISMATCH`:** Ensure `ANTHROPIC_API_KEY` is unset for `subscription` and set only for `api-key`; unset `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, and `CLAUDE_CODE_USE_*`.
+- **`AUTH_MODE_MISMATCH`:** Ensure `ANTHROPIC_API_KEY` is unset for `subscription` and set only for `api-key`; unset `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, and `CLAUDE_CODE_USE_FOUNDRY`.
 - **`OUT_EXISTS`:** Choose a new `--out` filename (never overwrite prior paid probe evidence).
