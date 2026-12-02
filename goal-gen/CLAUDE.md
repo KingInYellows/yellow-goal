@@ -25,7 +25,7 @@ CLAUDE.md · AGENTS.md
 docs/                 # prd.md (source of truth) + decisions/ (ADRs, MADR) + solutions/ (compounded learnings)
 plans/                # active plans + specs/ (requirement specs with stable R-/RR-ids, e.g. request-to-run-pipeline.md)
 backend/src/          # M1 core: planner/ extractors/ executors/ orchestrator/ db/ run/ events/ paths/
-                      # real-run/ (approval-gated real-run engine, ADR-0021)
+                      # real-run/ (approval-gated real-run engine, ADR-0020/0021)
                       # compiler: contracts/ intake/ inspection/ evidence/ research/
                       #           analysis/ packs/ packets/ providers/ cli/
 bin/goal-gen.mjs      # installed-package entry (tsx shim, ADR-0016) — same contract as `npm run cli --`
@@ -76,7 +76,7 @@ tests/                # unit + contracts/ + fixtures/ (incl. injection) + integr
 - Candidate-bound offline milestone: `npm run cli -- acceptance verify-candidate <profile-id> <candidate.json> [--profile-version <v>] [--json] [--bundle-dir <dir>]` and `npm run cli -- acceptance reproduce <bundle-dir> [--json]` (VS spec layer 3c; FILE-CONTENT overlay onto an engine-owned profile; profiles are keyed by id + version, `--profile-version` defaults to `1`, `config-repair@2` adds the real-run worker milestone text (AGX-R7); durable bundle; `reproduce` resolves the bundle's recorded profile version and dispatches by `COMPLETE` schema; not live execution; not verified single-milestone execution completed)
 - Committed-source capture: `npm run cli -- acceptance capture-source <profile-id> <repo> <commit> [--json] [--bundle-dir <dir>]` and `npm run cli -- acceptance verify-candidate package-manifest-lockfile <candidate.json> --from-capture <bundle-dir> [--json] [--bundle-dir <dir>]` (VS spec layers 3d/3e; Git object reads of a pinned commit; persist selected bytes; captured-base FILE-CONTENT overlay; not live execution; not verified single-milestone execution completed)
 - Run: `npm run cli -- run <request.json> --executor stub|claude-code` (RR11–RR20). `stub` is zero-spend and the only executor tests/CI may use. `claude-code` is real spend — never from CI or an autonomous session.
-- Real-run approval (ADR-0021; supersedes ADR-0020, spec `plans/specs/approval-gated-real-execution.md`): `npm run cli -- run manifest <request.json> --profile <id>[@<version>] --max-turns <n> --per-action-usd <usd> --total-usd <usd> --auth-mode subscription|api-key --allowed-tool <tool>… --bundle-dir <dir> --spend-ledger <file> [--json]` (offline, zero spend, deterministic `manifestHash`; the evidence destinations are approved with the manifest, AGX-R8a) and `npm run cli -- run approve <same flags> --out <path>` (mints a single-use `run-approval/v1` only after the operator types the fresh random challenge it shows at a TTY; refuses non-TTY with `APPROVAL_TTY_REQUIRED`). Not Protocol v1 capabilities. `run approve` is human-only — never from CI or an autonomous session. Runbook: `docs/operator-real-run.md`. The real run itself is `npm run cli -- run <request.json> --protocol v2 --executor agx-claude-code <same flags> --approval <path>` (real spend — human-only, never from CI or an autonomous session; `--yes` is rejected). Tests drive the engine (`backend/src/real-run/`, `runRealRun`) in-process or through `tests/harness/real-run-harness.ts` with the fake worker.
+- Real-run approval (ADR-0020, as amended by ADR-0021; spec `plans/specs/approval-gated-real-execution.md`): `npm run cli -- run manifest <request.json> --profile <id>[@<version>] --max-turns <n> --per-action-usd <usd> --total-usd <usd> --auth-mode subscription|api-key --allowed-tool <tool>… --bundle-dir <dir> --spend-ledger <file> [--json]` (offline, zero spend, deterministic `manifestHash`; the evidence destinations are approved with the manifest, AGX-R8a) and `npm run cli -- run approve <same flags> --out <path>` (mints a single-use `run-approval/v1` only after the operator types the fresh random challenge it shows at a TTY; refuses non-TTY with `APPROVAL_TTY_REQUIRED`). Not Protocol v1 capabilities. `run approve` is human-only — never from CI or an autonomous session. Runbook: `docs/operator-real-run.md`. The real run itself is `npm run cli -- run <request.json> --protocol v2 --executor agx-claude-code <same flags> --approval <path>` (real spend — human-only, never from CI or an autonomous session; `--yes` is rejected). Tests drive the engine (`backend/src/real-run/`, `runRealRun`) in-process or through `tests/harness/real-run-harness.ts` with the fake worker.
 - Install gate: `bash scripts/install-smoke.sh` (packs the tarball, installs it in a scratch dir, drives the `goal-gen` bin as a process — safe locally)
 - Operator recipe: `npm run test:operator-recipe` (= `bash scripts/operator-committed-source-paths.sh`; ADR-0019 CI gate; documented Path A / Path B fences plus Pack→Install state analog; temporary fixtures only)
 - Migrations: `npm run db:generate` after any `backend/src/db/schema.ts` change (writes the SQL + journal + snapshot that `tests/db/migrations.test.ts` replays) · `npm run db:migrate`
@@ -102,7 +102,7 @@ tests/                # unit + contracts/ + fixtures/ (incl. injection) + integr
 - Protocol v1 is noninteractive and stub-only. Missing required gate consent
   produces structured failure; sign-off is never auto-approved. Real executor
   permission mapping and target-repository execution remain deferred.
-- Protocol v2 (ADR-0021, supersedes ADR-0020; spec `plans/specs/approval-gated-real-execution.md`) is a superset of v1:
+- Protocol v2 (ADR-0020, as amended by ADR-0021; spec `plans/specs/approval-gated-real-execution.md`) is a superset of v1:
   `goal-gen capabilities --json --protocol v2` adds `supportedProtocols` and
   `run.executor.agx-claude-code` (bare `capabilities --json` stays byte-identical v1, pinned by
   `tests/golden/provider-v1/`); `--protocol v2 --executor stub` is the v1 stub run apart from the
@@ -123,7 +123,7 @@ tests/                # unit + contracts/ + fixtures/ (incl. injection) + integr
 the installed stdio consumer contract, independently of the PRD's M1/v1 scope.
 Preserve the canonical request and run-event/v1; advertise v1 only after all
 acceptance gates pass. Protocol v1 admits stub execution only; real execution is Protocol v2 behind
-approval (ADR-0021, see above). HTTP, remote
+approval (ADR-0020, as amended by ADR-0021, see above). HTTP, remote
 gates, persistence, live providers and target-repository execution remain
 separate work. Read the owning specification before changing protocol code.
 

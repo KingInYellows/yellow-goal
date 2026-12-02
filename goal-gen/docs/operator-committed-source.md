@@ -1,6 +1,6 @@
 # Operator runbook — committed-source capture (landed `main`)
 
-> Examples are a dated capture from 0.2.0; the package is now 0.4.0 — substitute the current version.
+> Historical capture of the 0.2.0 tarball (the package is now 0.4.0). The version, pinned SHA-256 and HEAD below identify that artifact; do not swap in a newer version without retargeting the pack identity.
 
 Local installable tarball of merged PR `#41`. Not a public release.
 Not a registry publish. Not `npm run runner`. Not live execution. Not

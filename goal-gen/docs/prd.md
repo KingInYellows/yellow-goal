@@ -196,8 +196,8 @@ Phasing (see [ADR-0018](decisions/0018-verified-single-milestone-execution.md) a
 6. **Still deferred:** live target-bound execution, Protocol v1 real-run capabilities,
    promoting scratch/`bypassPermissions` as an approved executor, and host/provider
    integration semantics (yellow-plugins). Provider Protocol v1 remains stub-only
-   (ADR-0017); real execution is Protocol v2 behind a single-use approval (ADR-0021,
-   superseding ADR-0020).
+   (ADR-0017); real execution is Protocol v2 behind a single-use approval (ADR-0020,
+   as amended by ADR-0021).
 
 World state and acceptance status come from recorded check results with **observed**
 outcomes against identified candidate content, not from the worker's self-report.

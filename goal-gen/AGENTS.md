@@ -17,7 +17,7 @@ Self-hosted GOAL generator: plain-English goal → LLM action-graph extraction �
 - Candidate-bound offline milestone: `npm run cli -- acceptance verify-candidate <profile-id> <candidate.json> [--json] [--bundle-dir <dir>]` and `npm run cli -- acceptance reproduce <bundle-dir> [--json]` (VS spec layer 3c; FILE-CONTENT overlay + durable installed replay; `reproduce` dispatches by `COMPLETE` schema; not live execution; not verified single-milestone execution completed)
 - Committed-source capture: `npm run cli -- acceptance capture-source <profile-id> <repo> <commit> [--json] [--bundle-dir <dir>]` and `npm run cli -- acceptance verify-candidate package-manifest-lockfile <candidate.json> --from-capture <bundle-dir> [--json] [--bundle-dir <dir>]` (VS spec layers 3d/3e; Git object reads of a pinned commit; persist selected bytes; captured-base FILE-CONTENT overlay; not live execution; not verified single-milestone execution completed)
 - Run: `npm run cli -- run <request.json> --executor stub|claude-code` (`stub` only from tests/CI)
-- Real-run approval (ADR-0021; supersedes ADR-0020): `npm run cli -- run manifest <request.json> …` (offline, zero spend) and `npm run cli -- run approve … --out <path>` (TTY-only human ceremony; never from CI or an autonomous session; not a Protocol v1 capability). Runbook: `docs/operator-real-run.md`.
+- Real-run approval (ADR-0020, as amended by ADR-0021): `npm run cli -- run manifest <request.json> …` (offline, zero spend) and `npm run cli -- run approve … --out <path>` (TTY-only human ceremony; never from CI or an autonomous session; not a Protocol v1 capability). Runbook: `docs/operator-real-run.md`.
 - Install gate: `bash scripts/install-smoke.sh` · Operator recipe: `npm run test:operator-recipe` (= `bash scripts/operator-committed-source-paths.sh`; ADR-0019 CI gate) · Real-run rehearsal: `npm run test:operator-recipe:real-run` (fake worker, zero spend) · Migrations: `npm run db:generate` after any `backend/src/db/schema.ts` change (the migration gate `tests/db/migrations.test.ts` fails otherwise)
 - Test-only zero-spend run: `npm run cli -- run <request.json> --executor stub`. The M1 runner (`npm run runner -- [--yes] "<goal>"` or `--request <file>`) is human-only: it can invoke real `claude -p`; never copy it into CI or an autonomous session. It refuses to start until the operator types a fresh challenge at a TTY, and `--yes` does not skip that (RR22).
 - Lint/format: `TBD` (not configured yet)
@@ -50,7 +50,7 @@ v1 = **M1: single executor (Claude Code), serial**, with ground-truth verify + r
 - Protocol v1 is noninteractive and stub-only. Missing required gate consent
   produces structured failure; sign-off is never auto-approved. Real executor
   permission mapping and target-repository execution remain deferred.
-- Protocol v2 (ADR-0021, supersedes ADR-0020; spec `plans/specs/approval-gated-real-execution.md`) is a superset of v1:
+- Protocol v2 (ADR-0020, as amended by ADR-0021; spec `plans/specs/approval-gated-real-execution.md`) is a superset of v1:
   `goal-gen capabilities --json --protocol v2` adds `supportedProtocols` and
   `run.executor.agx-claude-code` (bare `capabilities --json` stays byte-identical v1, pinned by
   `tests/golden/provider-v1/`); `--protocol v2 --executor stub` is the v1 stub run apart from the

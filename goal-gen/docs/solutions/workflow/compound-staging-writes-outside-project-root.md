@@ -82,8 +82,9 @@ commit `6fab49e`):
 2. Manually restored the full title/heading text in the truncated doc and renamed the truncated doc/marker slug to the complete `during-goap-re-extraction-append-only-action-authoring-after-verify-failure` form.
 3. Deleted the dangling `plans/background-compounding-triggers.md`
    reference line from all 3 docs.
-4. `git add -A` before `git commit --amend` (the amend takes only staged
-   changes), then `git push --force-with-lease`, then verified the fix landed on the remote with
+4. `git add -A` before `gt modify` (see [[gt-modify-stage-first]] — `gt
+   modify` here amends only staged changes), then `gt submit
+   --no-interactive`, then verified the fix landed on the remote with
    `git show origin/agent/docs/m1-compound-solutions:<path>` before
    treating either finding as resolved.
 
@@ -97,9 +98,10 @@ patched upstream.
 
 `git mv` preserves file history while relocating into the directory this
 project's own `CLAUDE.md` declares canonical. Verifying against
-`origin/<branch>` rather than trusting the local working tree or a
-reported diffstat closes the same trust gap: a plausible-looking diffstat is
-not evidence the right content actually shipped.
+`origin/<branch>` rather than trusting the local working tree or `gt
+modify`'s reported diffstat closes the same trust gap documented in
+[[gt-modify-stage-first]]: a plausible-looking diffstat is not evidence the
+right content actually shipped.
 
 ## Prevention
 
