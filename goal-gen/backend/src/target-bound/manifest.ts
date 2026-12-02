@@ -140,6 +140,17 @@ export function normalizeRoMountPath(raw: string): string {
   return trimTrailingSlashes(stripLeadingDotSlash(raw.trim()));
 }
 
+/**
+ * True when two normalized relative POSIX paths overlap as identical paths,
+ * ancestor/descendant, or parent/child (used to detect roMount masking).
+ */
+export function doRelativePathsOverlap(a: string, b: string): boolean {
+  const normA = trimTrailingSlashes(stripLeadingDotSlash(a));
+  const normB = trimTrailingSlashes(stripLeadingDotSlash(b));
+  if (normA === '' || normB === '') return false;
+  return normA === normB || normA.startsWith(`${normB}/`) || normB.startsWith(`${normA}/`);
+}
+
 function isValidRelativeRoMount(value: string): boolean {
   if (value === '' || value === '.' || value.startsWith('/') || value.includes('\\') || value.includes('\0')) {
     return false;

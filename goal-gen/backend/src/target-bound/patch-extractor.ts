@@ -279,7 +279,6 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
     const baseBlobPaths = new Set(
       lsTreeRes.stdout
         .split('\0')
-        .map((p) => p.trim())
         .filter((p) => p.length > 0),
     );
 
@@ -471,6 +470,8 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
     }
 
     const rootFd = openSync(canonCheckout, DIRECTORY_NOFOLLOW_FLAGS);
+    const pendingRemovals: string[] = [];
+    const pendingUpdates: Array<{ rel: string; mode: '100644' | '100755'; blobSha: string }> = [];
     try {
       for (const rel of [...allowedCandidates].sort()) {
         const allowDirLeaf = !baseBlobPaths.has(rel) && input.allowedPaths.includes(rel);
@@ -483,12 +484,7 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
         }
         if (read.kind === 'missing') {
           if (baseBlobPaths.has(rel)) {
-            const rmRes = runTargetBoundGit(['update-index', '--force-remove', '--', rel], canonCheckout, {
-              env: extractEnv,
-            });
-            if (rmRes.status !== 0) {
-              throw new Error(`update-index --force-remove failed for ${rel}: ${rmRes.stderr.trim()}`);
-            }
+            pendingRemovals.push(rel);
           }
           continue;
         }
@@ -499,9 +495,19 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
         if (hashRes.status !== 0) {
           throw new Error(`hash-object failed for ${rel}: ${hashRes.stderr.trim()}`);
         }
-        const blobSha = hashRes.stdout.trim();
+        pendingUpdates.push({ rel, mode: read.mode, blobSha: hashRes.stdout.trim() });
+      }
+      for (const rel of pendingRemovals) {
+        const rmRes = runTargetBoundGit(['update-index', '--force-remove', '--', rel], canonCheckout, {
+          env: extractEnv,
+        });
+        if (rmRes.status !== 0) {
+          throw new Error(`update-index --force-remove failed for ${rel}: ${rmRes.stderr.trim()}`);
+        }
+      }
+      for (const { rel, mode, blobSha } of pendingUpdates) {
         const updRes = runTargetBoundGit(
-          ['update-index', '--add', '--cacheinfo', `${read.mode},${blobSha},${rel}`],
+          ['update-index', '--add', '--cacheinfo', `${mode},${blobSha},${rel}`],
           canonCheckout,
           { env: extractEnv },
         );
@@ -561,7 +567,6 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
       ...new Set(
         changedRes.stdout
           .split('\0')
-          .map((p) => p.trim())
           .filter((p) => p.length > 0),
       ),
     ].sort();
@@ -592,11 +597,10 @@ const GIT_SINGLE_CHAR_ESCAPES: Readonly<Record<string, number>> = {
 };
 
 function unquoteGitHeaderPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('"') || !trimmed.endsWith('"') || trimmed.length < 2) {
-    return trimmed;
+  if (!raw.startsWith('"') || !raw.endsWith('"') || raw.length < 2) {
+    return raw;
   }
-  const inner = trimmed.slice(1, -1);
+  const inner = raw.slice(1, -1);
   const bytes: number[] = [];
   let i = 0;
   while (i < inner.length) {
@@ -634,7 +638,8 @@ function unquoteGitHeaderPath(raw: string): string {
 }
 
 function stripDiffPrefix(raw: string): string | null {
-  const unquoted = unquoteGitHeaderPath(raw);
+  const withoutGitTab = raw.endsWith('\t') ? raw.slice(0, -1) : raw;
+  const unquoted = unquoteGitHeaderPath(withoutGitTab);
   if (unquoted === '/dev/null') return null;
   if (unquoted.startsWith('a/') || unquoted.startsWith('b/')) {
     return unquoted.slice(2);
@@ -646,21 +651,21 @@ function parseDiffGitHeader(
   rest: string,
   hints?: { readonly leftHint?: string; readonly rightHint?: string },
 ): { left: string; right: string } | null {
-  const quotedBoth = /^"a\/((?:[^"\\]|\\.)*)"\s+"b\/((?:[^"\\]|\\.)*)"$/.exec(rest);
+  const quotedBoth = /^"a\/((?:[^"\\]|\\.)*)" "b\/((?:[^"\\]|\\.)*)"$/.exec(rest);
   if (quotedBoth !== null) {
     return {
       left: unquoteGitHeaderPath(`"${quotedBoth[1]!}"`),
       right: unquoteGitHeaderPath(`"${quotedBoth[2]!}"`),
     };
   }
-  const quotedLeft = /^"a\/((?:[^"\\]|\\.)*)"\s+b\/(.+)$/.exec(rest);
+  const quotedLeft = /^"a\/((?:[^"\\]|\\.)*)" b\/(.+)$/.exec(rest);
   if (quotedLeft !== null) {
     return {
       left: unquoteGitHeaderPath(`"${quotedLeft[1]!}"`),
       right: quotedLeft[2]!,
     };
   }
-  const quotedRight = /^a\/(.+?)\s+"b\/((?:[^"\\]|\\.)*)"$/.exec(rest);
+  const quotedRight = /^a\/(.+) "b\/((?:[^"\\]|\\.)*)"$/.exec(rest);
   if (quotedRight !== null) {
     return {
       left: quotedRight[1]!,

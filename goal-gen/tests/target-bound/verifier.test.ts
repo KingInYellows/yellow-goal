@@ -5,7 +5,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { appendFile, chmod, mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, cp, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -20,6 +20,7 @@ import {
   type VerifierSandboxProfile,
 } from '../../backend/src/sandbox/types';
 import {
+  createDeterministicCandidateCommit,
   extractFilteredCandidatePatch,
   materializeDetachedBaseCheckout,
   observeTargetBoundCheckout,
@@ -854,6 +855,335 @@ describe('host git metadata isolation & raw-byte measurement regressions (PR #15
       timeoutMs: 10_000,
     });
     expect(safeRes.accepted).toBe(true);
+  });
+});
+
+describe('PR #155 Codex review regressions (roMounts masking, gitattributes raw-byte parity, trailing-space paths)', () => {
+  it('rejects fail-closed when roMounts overlaps changed candidate path (descendant, exact, parent conflict, and direct observer)', async () => {
+    const roRepo = path.join(tempDir, 'ro-overlap-repo');
+    await mkdir(path.join(roRepo, 'src', 'sub'), { recursive: true });
+    await writeFile(path.join(roRepo, 'src', 'value.txt'), 'good\n', 'utf8');
+    await writeFile(path.join(roRepo, 'src', 'sibling.txt'), 'sibling-v1\n', 'utf8');
+    await writeFile(path.join(roRepo, 'src', 'sub', 'dep.txt'), 'dep-good\n', 'utf8');
+    runGit(roRepo, ['init', '-q']);
+    runGit(roRepo, ['add', '-A']);
+    runGit(roRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'init']);
+    const roSha = runGit(roRepo, ['rev-parse', 'HEAD']);
+
+    // Extract a patch changing src/value.txt from 'good' to 'bad'
+    let badValuePatch: Buffer;
+    {
+      const w = await materializeDetachedBaseCheckout({ targetRepository: roRepo, baseSha: roSha });
+      try {
+        await writeFile(path.join(w.checkoutPath, 'src', 'value.txt'), 'bad\n', 'utf8');
+        const ext = extractFilteredCandidatePatch({
+          checkoutPath: w.checkoutPath,
+          baseGitDir: w.baseGitDir,
+          baseSha: roSha,
+          allowedPaths: ['src/**'],
+        });
+        if (!ext.ok) throw new Error('extract failed');
+        badValuePatch = ext.patch;
+      } finally {
+        await w.cleanup();
+      }
+    }
+
+    // Mock sandbox modeling bwrap --ro-bind masking mount.target with mount.source during checks
+    let launched = false;
+    const mountModelingSandbox = mockVerifierSandbox(async (profile, request) => {
+      launched = true;
+      const backups: Array<{ target: string; orig: Buffer }> = [];
+      for (const mount of profile.roMounts) {
+        if (!mount.target) continue;
+        const orig = await readFile(mount.target).catch(() => null);
+        if (orig !== null) backups.push({ target: mount.target, orig });
+        await cp(mount.source, mount.target, { recursive: true, force: true });
+      }
+      try {
+        const res = spawnSync(request.command, [...request.args], {
+          cwd: request.cwd,
+          encoding: 'utf8',
+          timeout: request.timeoutMs,
+        });
+        return {
+          exitCode: res.status ?? 1,
+          signal: res.signal ?? null,
+          stdout: res.stdout ?? '',
+          stderr: res.stderr ?? '',
+          killReason: 'none',
+        };
+      } finally {
+        for (const b of backups) {
+          await writeFile(b.target, b.orig);
+        }
+      }
+    });
+
+    // (1) Descendant under roMount (`roMounts: ['src']`, candidate changes `src/value.txt`)
+    const descendantRes = await verifyTargetBoundPatch({
+      targetRepository: roRepo,
+      baseSha: roSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'requires-good', command: 'grep -qx good src/value.txt', cwd: '.' }],
+      roMounts: ['src'],
+      candidatePatch: badValuePatch,
+      sandbox: mountModelingSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(launched).toBe(false);
+    expect(descendantRes.accepted).toBe(false);
+    expect(descendantRes.decision.reasons).toContain('ro-mount-masked-candidate-path:src/value.txt');
+
+    // (2) Exact match (`roMounts: ['src/value.txt']`, candidate changes `src/value.txt`)
+    const exactRes = await verifyTargetBoundPatch({
+      targetRepository: roRepo,
+      baseSha: roSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'requires-good', command: 'grep -qx good src/value.txt', cwd: '.' }],
+      roMounts: ['src/value.txt'],
+      candidatePatch: badValuePatch,
+      sandbox: mountModelingSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(launched).toBe(false);
+    expect(exactRes.accepted).toBe(false);
+    expect(exactRes.decision.reasons).toContain('ro-mount-masked-candidate-path:src/value.txt');
+
+    // (3) Parent directory / file conflict (`roMounts: ['src/sub/dep.txt']`, candidate replaces `src/sub` with a file)
+    let parentConflictPatch: Buffer;
+    {
+      const w = await materializeDetachedBaseCheckout({ targetRepository: roRepo, baseSha: roSha });
+      try {
+        await rm(path.join(w.checkoutPath, 'src', 'sub'), { recursive: true, force: true });
+        await writeFile(path.join(w.checkoutPath, 'src', 'sub'), 'file-replacing-dir\n', 'utf8');
+        runGit(w.checkoutPath, ['add', '-A']);
+        const diffOut = spawnSync('git', ['-C', w.checkoutPath, 'diff', '--cached', '--binary', roSha]);
+        if (diffOut.status !== 0) throw new Error('git diff failed');
+        parentConflictPatch = diffOut.stdout;
+      } finally {
+        await w.cleanup();
+      }
+    }
+    const parentRes = await verifyTargetBoundPatch({
+      targetRepository: roRepo,
+      baseSha: roSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'check', command: 'true', cwd: '.' }],
+      roMounts: ['src/sub/dep.txt'],
+      candidatePatch: parentConflictPatch,
+      sandbox: mountModelingSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(launched).toBe(false);
+    expect(parentRes.accepted).toBe(false);
+    expect(parentRes.decision.reasons.some((r) => r.startsWith('ro-mount-masked-candidate-path:'))).toBe(true);
+
+    // (4) Direct observeTargetBoundCheckout with candidateCommit changing file under roMounts
+    {
+      const c = await materializeDetachedBaseCheckout({
+        targetRepository: roRepo,
+        baseSha: roSha,
+        seedPatch: badValuePatch,
+      });
+      try {
+        const treeSha = runGit(c.checkoutPath, ['write-tree']);
+        const commitSha = createDeterministicCandidateCommit(c.checkoutPath, treeSha, roSha);
+        runGit(c.checkoutPath, ['update-ref', '--no-deref', 'HEAD', commitSha]);
+        const obs = await observeTargetBoundCheckout({
+          checkoutPath: c.checkoutPath,
+          baseSha: roSha,
+          candidateCommit: commitSha,
+          candidateTree: treeSha,
+          requiredChecks: [{ id: 'requires-good', command: 'grep -qx good src/value.txt', cwd: '.' }],
+          roMounts: ['src'],
+          targetRepository: roRepo,
+          sandbox: mountModelingSandbox,
+          timeoutMs: 10_000,
+        });
+        expect(launched).toBe(false);
+        expect(obs.checks).toEqual([]);
+        expect(obs.faults[0]?.code).toBe('RO_MOUNT_MASKED_CHANGE');
+      } finally {
+        await c.cleanup();
+      }
+    }
+
+    // (5) Non-overlapping sibling file (`roMounts: ['src/sub']`, candidate changes `src/sibling.txt`) still succeeds
+    let siblingPatch: Buffer;
+    {
+      const w = await materializeDetachedBaseCheckout({ targetRepository: roRepo, baseSha: roSha });
+      try {
+        await writeFile(path.join(w.checkoutPath, 'src', 'sibling.txt'), 'sibling-v2\n', 'utf8');
+        const ext = extractFilteredCandidatePatch({
+          checkoutPath: w.checkoutPath,
+          baseGitDir: w.baseGitDir,
+          baseSha: roSha,
+          allowedPaths: ['src/**'],
+        });
+        if (!ext.ok) throw new Error('extract failed');
+        siblingPatch = ext.patch;
+      } finally {
+        await w.cleanup();
+      }
+    }
+    const siblingRes = await verifyTargetBoundPatch({
+      targetRepository: roRepo,
+      baseSha: roSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'check-sibling', command: 'grep -qx sibling-v2 src/sibling.txt', cwd: '.' }],
+      roMounts: ['src/sub'],
+      candidatePatch: siblingPatch,
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(siblingRes.accepted).toBe(true);
+    expect(siblingRes.outcomes[0]?.status).toBe('passed');
+  });
+
+  it('materializes exact raw blob bytes for .gitattributes eol=crlf, ident, and working-tree-encoding on 0-byte and edited patches', async () => {
+    const attrRepo = path.join(tempDir, 'attr-crlf-repo');
+    await mkdir(path.join(attrRepo, 'src'), { recursive: true });
+    await writeFile(
+      path.join(attrRepo, '.gitattributes'),
+      '*.txt text eol=crlf ident\n*.enc working-tree-encoding=UTF-16LE\n',
+      'utf8',
+    );
+    await writeFile(path.join(attrRepo, 'src', 'note.txt'), 'line1\n$Id$\n', 'utf8');
+    await writeFile(path.join(attrRepo, 'src', 'msg.enc'), Buffer.from('encoded-raw\n', 'utf16le'));
+
+    runGit(attrRepo, ['init', '-q']);
+    runGit(attrRepo, ['add', '-A']);
+    runGit(attrRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'attr-init']);
+    const attrSha = runGit(attrRepo, ['rev-parse', 'HEAD']);
+
+    // 0-byte patch must pass preCheckTree === candidateTree and expose exact LF raw bytes to checks
+    const zeroRes = await verifyTargetBoundPatch({
+      targetRepository: attrRepo,
+      baseSha: attrSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [
+        {
+          id: 'raw-lf-check',
+          command: `${JSON.stringify(process.execPath)} -e "const fs=require('fs'); const a=fs.readFileSync('src/note.txt','utf8'); const b=fs.readFileSync('src/msg.enc','utf8'); if(a!=='line1\\n\\x24Id\\x24\\n'||b!=='encoded-raw\\n') process.exit(2);"`,
+          cwd: '.',
+        },
+      ],
+      roMounts: [],
+      candidatePatch: Buffer.alloc(0),
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(zeroRes.accepted).toBe(true);
+    expect(zeroRes.outcomes[0]?.status).toBe('passed');
+    expect(zeroRes.outcomes[0]?.preCheckTree).toBe(zeroRes.candidateTree);
+    expect(zeroRes.outcomes[0]?.postCheckTree).toBe(zeroRes.candidateTree);
+
+    // Non-empty patch editing src/note.txt with LF bytes also passes preCheckTree === candidateTree
+    let attrPatch: Buffer;
+    {
+      const w = await materializeDetachedBaseCheckout({ targetRepository: attrRepo, baseSha: attrSha });
+      try {
+        await writeFile(path.join(w.checkoutPath, 'src', 'note.txt'), 'line1\nline2\n', 'utf8');
+        const ext = extractFilteredCandidatePatch({
+          checkoutPath: w.checkoutPath,
+          baseGitDir: w.baseGitDir,
+          baseSha: attrSha,
+          allowedPaths: ['src/**'],
+        });
+        if (!ext.ok) throw new Error('extract failed');
+        attrPatch = ext.patch;
+      } finally {
+        await w.cleanup();
+      }
+    }
+    const editRes = await verifyTargetBoundPatch({
+      targetRepository: attrRepo,
+      baseSha: attrSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [
+        {
+          id: 'edited-lf-check',
+          command: `${JSON.stringify(process.execPath)} -e "const fs=require('fs'); if(fs.readFileSync('src/note.txt','utf8')!=='line1\\nline2\\n') process.exit(2);"`,
+          cwd: '.',
+        },
+      ],
+      roMounts: [],
+      candidatePatch: attrPatch,
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(editRes.accepted).toBe(true);
+    expect(editRes.outcomes[0]?.preCheckTree).toBe(editRes.candidateTree);
+
+    // Check mutating src/note.txt to CRLF must still be caught as blocked
+    const mutateToCrlfSandbox = mockVerifierSandbox(async (profile) => {
+      await writeFile(path.join(profile.checkoutPath, 'src', 'note.txt'), 'line1\r\nline2\r\n', 'utf8');
+      return { exitCode: 0, signal: null, stdout: '', stderr: '', killReason: 'none' };
+    });
+    const mutRes = await verifyTargetBoundPatch({
+      targetRepository: attrRepo,
+      baseSha: attrSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'crlf-mutate', command: 'true', cwd: '.' }],
+      roMounts: [],
+      candidatePatch: attrPatch,
+      sandbox: mutateToCrlfSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(mutRes.accepted).toBe(false);
+    expect(mutRes.outcomes[0]).toMatchObject({ status: 'blocked', reason: MUTATED_CANDIDATE_REASON });
+  });
+
+  it('verifies modification and deletion of tracked filenames with trailing/leading whitespace end-to-end', async () => {
+    const wsRepo = path.join(tempDir, 'ws-verify-repo');
+    await mkdir(path.join(wsRepo, 'src'), { recursive: true });
+    await writeFile(path.join(wsRepo, 'src', 'trailing space.txt '), 'old-trailing\n', 'utf8');
+    await writeFile(path.join(wsRepo, 'src', ' leading.txt'), 'old-leading\n', 'utf8');
+    runGit(wsRepo, ['init', '-q']);
+    runGit(wsRepo, ['add', '-A']);
+    runGit(wsRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'ws-init']);
+    const wsSha = runGit(wsRepo, ['rev-parse', 'HEAD']);
+
+    let wsPatch: Buffer;
+    {
+      const w = await materializeDetachedBaseCheckout({ targetRepository: wsRepo, baseSha: wsSha });
+      try {
+        await rm(path.join(w.checkoutPath, 'src', 'trailing space.txt '));
+        await writeFile(path.join(w.checkoutPath, 'src', ' leading.txt'), 'new-leading\n', 'utf8');
+        const ext = extractFilteredCandidatePatch({
+          checkoutPath: w.checkoutPath,
+          baseGitDir: w.baseGitDir,
+          baseSha: wsSha,
+          allowedPaths: ['src/**'],
+        });
+        expect(ext.ok).toBe(true);
+        if (!ext.ok) throw new Error('extract failed');
+        expect(ext.changedAllowedPaths).toEqual(['src/ leading.txt', 'src/trailing space.txt ']);
+        wsPatch = ext.patch;
+      } finally {
+        await w.cleanup();
+      }
+    }
+
+    const res = await verifyTargetBoundPatch({
+      targetRepository: wsRepo,
+      baseSha: wsSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [
+        {
+          id: 'ws-check',
+          command: `${JSON.stringify(process.execPath)} -e "const fs=require('fs'); if(fs.existsSync('src/trailing space.txt ')) process.exit(2); if(fs.readFileSync('src/ leading.txt','utf8')!=='new-leading\\n') process.exit(3);"`,
+          cwd: '.',
+        },
+      ],
+      roMounts: [],
+      candidatePatch: wsPatch,
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(res.accepted).toBe(true);
+    expect(res.outcomes[0]?.status).toBe('passed');
   });
 });
 

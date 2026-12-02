@@ -46,6 +46,7 @@ import type { SandboxAdapter, SandboxReadOnlyMount, SandboxResult } from '../san
 import { buildTargetBoundGitEnv, runTargetBoundGit } from './checkout';
 import { isSameOrInside } from '../cli/run-manifest';
 import {
+  doRelativePathsOverlap,
   normalizeRoMountPath,
   validateTargetBoundRoMounts,
   type TargetBoundRequiredCheck,
@@ -188,6 +189,36 @@ function readCommitTreeMetadata(
   }
 
   return { trackedRoMounts, trackedGitlinks };
+}
+
+function readCandidateChangedPaths(
+  metaGitDir: string,
+  metaCwd: string,
+  baseSha: string,
+  candidateCommit: string,
+): string[] {
+  if (baseSha === candidateCommit) return [];
+  const res = runTargetBoundGit(
+    [
+      `--git-dir=${metaGitDir}`,
+      '-c',
+      'core.quotePath=false',
+      'diff-tree',
+      '--no-commit-id',
+      '--name-only',
+      '-r',
+      '--no-renames',
+      '-z',
+      baseSha,
+      candidateCommit,
+    ],
+    metaCwd,
+    { env: buildTargetBoundGitEnv({ GIT_DIR: metaGitDir }) },
+  );
+  if (res.status !== 0) {
+    throw new Error(`diff-tree failed for ${baseSha}..${candidateCommit}: ${res.stderr.trim()}`);
+  }
+  return res.stdout.split('\0').filter((p) => p.length > 0);
 }
 
 function findEmptyDirsExcludingRoMounts(
@@ -842,6 +873,7 @@ export interface ObserveTargetBoundCheckoutInput {
   readonly candidateTree: string;
   readonly requiredChecks: readonly TargetBoundRequiredCheck[];
   readonly roMounts: readonly string[];
+  readonly candidateChangedPaths?: readonly string[];
   readonly targetRepository: string;
   readonly sandbox: SandboxAdapter;
   readonly timeoutMs: number;
@@ -988,6 +1020,21 @@ export async function observeTargetBoundCheckout(
     roMounts,
   );
   const preFaults = collectPreconditionFaultsExcludingRoMounts(canonCheckout, roMounts, trackedGitlinks);
+  if (roMounts.length > 0) {
+    const changedPaths = new Set<string>([
+      ...readCandidateChangedPaths(metaGitDir, metaCwd, input.baseSha, input.candidateCommit),
+      ...(input.candidateChangedPaths ?? []),
+    ]);
+    for (const rel of [...changedPaths].sort()) {
+      const overlappingMount = roMounts.find((mount) => doRelativePathsOverlap(rel, mount));
+      if (overlappingMount !== undefined) {
+        preFaults.push({
+          code: 'RO_MOUNT_MASKED_CHANGE',
+          message: `candidate change '${rel}' overlaps read-only mount '${overlappingMount}'`,
+        });
+      }
+    }
+  }
   if (preFaults.length > 0) {
     return {
       baseRevision: input.baseSha,

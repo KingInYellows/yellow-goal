@@ -4,7 +4,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -153,6 +153,28 @@ describe('target-bound checkout & SourceCanary (TBX-R14, R15)', () => {
       });
       expect(headCheck.status).toBe(0);
       expect(headCheck.stdout.trim()).toBe(baseSha);
+    } finally {
+      await handle.cleanup();
+    }
+  });
+
+  it('materializes exact raw blob bytes even with .gitattributes eol=crlf, ident, and working-tree-encoding (Codex P2)', async () => {
+    const attrRepo = path.join(tempDir, 'attr-repo');
+    await mkdir(path.join(attrRepo, 'sub'), { recursive: true });
+    await writeFile(path.join(attrRepo, '.gitattributes'), '*.txt text eol=crlf ident\n', 'utf8');
+    await writeFile(path.join(attrRepo, 'sub', '.gitattributes'), '*.enc working-tree-encoding=UTF-16LE\n', 'utf8');
+    await writeFile(path.join(attrRepo, 'sub', 'raw.txt'), 'a\nb\n$Id$\n', 'utf8');
+    await writeFile(path.join(attrRepo, 'sub', 'raw.enc'), Buffer.from('utf8-blob\n', 'utf16le'));
+
+    runGit(attrRepo, ['init', '-q']);
+    runGit(attrRepo, ['add', '-A']);
+    runGit(attrRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'init']);
+    const attrSha = runGit(attrRepo, ['rev-parse', 'HEAD']);
+
+    const handle = await materializeDetachedBaseCheckout({ targetRepository: attrRepo, baseSha: attrSha });
+    try {
+      expect(await readFile(path.join(handle.checkoutPath, 'sub', 'raw.txt'), 'utf8')).toBe('a\nb\n$Id$\n');
+      expect(await readFile(path.join(handle.checkoutPath, 'sub', 'raw.enc'), 'utf8')).toBe('utf8-blob\n');
     } finally {
       await handle.cleanup();
     }

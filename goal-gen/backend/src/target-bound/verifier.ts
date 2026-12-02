@@ -18,7 +18,7 @@ import {
   runTargetBoundGit,
   runTargetBoundGitBuffer,
 } from './checkout';
-import { isPathAllowed, type TargetBoundRequiredCheck } from './manifest';
+import { doRelativePathsOverlap, isPathAllowed, normalizeRoMountPath, type TargetBoundRequiredCheck } from './manifest';
 import {
   computeRoMountsProvenanceDigest,
   observeTargetBoundCheckout,
@@ -99,7 +99,8 @@ function decideTargetBoundObservation(observation: TargetBoundObservationResult)
 export async function verifyTargetBoundPatch(
   input: TargetBoundVerificationInput,
 ): Promise<TargetBoundVerificationResult> {
-  const roMountsProvenanceDigest = computeRoMountsProvenanceDigest(input.targetRepository, input.roMounts);
+  const normalizedRoMounts = [...new Set(input.roMounts.map(normalizeRoMountPath))].sort();
+  const roMountsProvenanceDigest = computeRoMountsProvenanceDigest(input.targetRepository, normalizedRoMounts);
   const checkout = await materializeDetachedBaseCheckout({
     targetRepository: input.targetRepository,
     baseSha: input.baseSha,
@@ -112,10 +113,12 @@ export async function verifyTargetBoundPatch(
       GIT_DIR: checkoutGitDir,
       GIT_WORK_TREE: checkout.checkoutPath,
     });
+    let verifiedChangedPaths: string[] = [];
 
     if (input.candidatePatch.length > 0) {
+      let patchTouchedPaths: string[];
       try {
-        assertPatchTouchesOnlyAllowedPaths(input.candidatePatch, input.allowedPaths);
+        patchTouchedPaths = assertPatchTouchesOnlyAllowedPaths(input.candidatePatch, input.allowedPaths);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         return {
@@ -130,10 +133,29 @@ export async function verifyTargetBoundPatch(
         };
       }
 
-      const checkApply = runTargetBoundGitBuffer(['apply', '--binary', '--check'], checkout.checkoutPath, {
-        env: applyEnv,
-        input: input.candidatePatch,
-      });
+      for (const rel of patchTouchedPaths) {
+        if (normalizedRoMounts.some((mount) => doRelativePathsOverlap(rel, mount))) {
+          return {
+            accepted: false,
+            candidateTree: '',
+            candidateCommit: '',
+            roMountsProvenanceDigest,
+            roMountsMutated: false,
+            outcomes: [],
+            recorder: null,
+            decision: { accepted: false, reasons: [`ro-mount-masked-candidate-path:${rel}`] },
+          };
+        }
+      }
+
+      const checkApply = runTargetBoundGitBuffer(
+        ['-c', 'core.autocrlf=false', 'apply', '--binary', '--check'],
+        checkout.checkoutPath,
+        {
+          env: applyEnv,
+          input: input.candidatePatch,
+        },
+      );
       if (checkApply.status !== 0) {
         return {
           accepted: false,
@@ -147,10 +169,14 @@ export async function verifyTargetBoundPatch(
         };
       }
 
-      const applyRes = runTargetBoundGitBuffer(['apply', '--binary', '--index'], checkout.checkoutPath, {
-        env: applyEnv,
-        input: input.candidatePatch,
-      });
+      const applyRes = runTargetBoundGitBuffer(
+        ['-c', 'core.autocrlf=false', 'apply', '--binary', '--index'],
+        checkout.checkoutPath,
+        {
+          env: applyEnv,
+          input: input.candidatePatch,
+        },
+      );
       if (applyRes.status !== 0) {
         return {
           accepted: false,
@@ -183,8 +209,8 @@ export async function verifyTargetBoundPatch(
       }
       const changedPaths = diffNames.stdout
         .split('\0')
-        .map((p) => p.trim())
         .filter((p) => p.length > 0);
+      verifiedChangedPaths = changedPaths;
       const changedSet = new Set(changedPaths);
 
       for (const rel of changedPaths) {
@@ -200,9 +226,21 @@ export async function verifyTargetBoundPatch(
             decision: { accepted: false, reasons: [`unauthorized-patch-path:${rel}`] },
           };
         }
+        if (normalizedRoMounts.some((mount) => doRelativePathsOverlap(rel, mount))) {
+          return {
+            accepted: false,
+            candidateTree: '',
+            candidateCommit: '',
+            roMountsProvenanceDigest,
+            roMountsMutated: false,
+            outcomes: [],
+            recorder: null,
+            decision: { accepted: false, reasons: [`ro-mount-masked-candidate-path:${rel}`] },
+          };
+        }
       }
 
-      const lsFiles = runTargetBoundGit(['-c', 'core.quotePath=false', 'ls-files', '-s'], checkout.checkoutPath, {
+      const lsFiles = runTargetBoundGit(['-c', 'core.quotePath=false', 'ls-files', '-s', '-z'], checkout.checkoutPath, {
         env: applyEnv,
       });
       if (lsFiles.status !== 0) {
@@ -217,10 +255,9 @@ export async function verifyTargetBoundPatch(
           decision: { accepted: false, reasons: ['patch-apply-failed'] },
         };
       }
-      for (const line of lsFiles.stdout.split('\n')) {
-        const trimmed = line.trim();
-        if (trimmed === '') continue;
-        const match = /^([0-7]{6})\s+[0-9a-f]{40}\s+\d+\t(.+)$/.exec(trimmed);
+      for (const entry of lsFiles.stdout.split('\0')) {
+        if (entry === '') continue;
+        const match = /^([0-7]{6})\s+[0-9a-f]{40}\s+\d+\t(.+)$/.exec(entry);
         if (match === null) continue;
         const [, mode, rel] = match;
         if (rel !== undefined && changedSet.has(rel) && (mode === '120000' || mode === '160000')) {
@@ -310,7 +347,8 @@ export async function verifyTargetBoundPatch(
       candidateCommit,
       candidateTree,
       requiredChecks: input.requiredChecks,
-      roMounts: input.roMounts,
+      roMounts: normalizedRoMounts,
+      candidateChangedPaths: verifiedChangedPaths,
       targetRepository: input.targetRepository,
       sandbox: input.sandbox,
       timeoutMs: input.timeoutMs,

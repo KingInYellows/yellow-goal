@@ -359,8 +359,15 @@ export async function materializeDetachedBaseCheckout(
     if (!statSync(checkoutGitDir).isDirectory()) {
       throw new Error('initialized checkout is missing .git directory');
     }
+    const checkoutInfoDir = path.join(checkoutGitDir, 'info');
+    mkdirSync(checkoutInfoDir, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(checkoutInfoDir, 'attributes'),
+      '* -text -crlf -eol -filter -ident -working-tree-encoding\n',
+      'utf8',
+    );
     writeFileSync(path.join(checkoutGitDir, 'shallow'), `${baseSha}\n`, 'utf8');
-    runGitUtf8OrThrow(['checkout', '-q', '--detach', baseSha], checkoutPath);
+    runGitUtf8OrThrow(['-c', 'core.autocrlf=false', 'checkout', '-q', '--detach', baseSha], checkoutPath);
     runGitUtf8OrThrow([`--git-dir=${baseGitDir}`, 'update-ref', '--no-deref', 'HEAD', baseSha], root);
     runGitUtf8OrThrow([`--git-dir=${baseGitDir}`, 'update-ref', 'refs/heads/base', baseSha], root);
 
@@ -369,17 +376,25 @@ export async function materializeDetachedBaseCheckout(
         GIT_DIR: checkoutGitDir,
         GIT_WORK_TREE: checkoutPath,
       });
-      const checkRes = runTargetBoundGitBuffer(['apply', '--binary', '--check'], checkoutPath, {
-        env: applyEnv,
-        input: input.seedPatch,
-      });
+      const checkRes = runTargetBoundGitBuffer(
+        ['-c', 'core.autocrlf=false', 'apply', '--binary', '--check'],
+        checkoutPath,
+        {
+          env: applyEnv,
+          input: input.seedPatch,
+        },
+      );
       if (checkRes.status !== 0) {
         throw new Error(`seedPatch apply --check failed: ${checkRes.stderr.trim()}`);
       }
-      const applyRes = runTargetBoundGitBuffer(['apply', '--binary', '--index'], checkoutPath, {
-        env: applyEnv,
-        input: input.seedPatch,
-      });
+      const applyRes = runTargetBoundGitBuffer(
+        ['-c', 'core.autocrlf=false', 'apply', '--binary', '--index'],
+        checkoutPath,
+        {
+          env: applyEnv,
+          input: input.seedPatch,
+        },
+      );
       if (applyRes.status !== 0) {
         throw new Error(`seedPatch apply --index failed: ${applyRes.stderr.trim()}`);
       }

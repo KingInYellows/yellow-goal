@@ -496,4 +496,82 @@ describe('filtered candidate.patch extractor (TBX-R16, R17)', () => {
       await editCheckout.cleanup();
     }
   });
+
+  it('preserves leading and trailing whitespace in tracked filenames during modification, deletion, and header parsing (Codex P2)', async () => {
+    const wsRepo = path.join(tempDir, 'ws-repo');
+    await mkdir(path.join(wsRepo, 'src'), { recursive: true });
+    await writeFile(path.join(wsRepo, 'src', 'trailing space.txt '), 'trailing-v1\n', 'utf8');
+    await writeFile(path.join(wsRepo, 'src', 'another trailing '), 'del-v1\n', 'utf8');
+    await writeFile(path.join(wsRepo, 'src', ' leading.txt'), 'leading-v1\n', 'utf8');
+    runGit(wsRepo, ['init', '-q']);
+    runGit(wsRepo, ['add', '-A']);
+    runGit(wsRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'ws-init']);
+    const wsSha = runGit(wsRepo, ['rev-parse', 'HEAD']);
+
+    // Delete 'src/another trailing ', modify 'src/trailing space.txt ' and 'src/ leading.txt'
+    const c1 = await materializeDetachedBaseCheckout({ targetRepository: wsRepo, baseSha: wsSha });
+    try {
+      await rm(path.join(c1.checkoutPath, 'src', 'another trailing '));
+      await writeFile(path.join(c1.checkoutPath, 'src', 'trailing space.txt '), 'trailing-v2\n', 'utf8');
+      await writeFile(path.join(c1.checkoutPath, 'src', ' leading.txt'), 'leading-v2\n', 'utf8');
+
+      const res = extractFilteredCandidatePatch({
+        checkoutPath: c1.checkoutPath,
+        baseGitDir: c1.baseGitDir,
+        baseSha: wsSha,
+        allowedPaths: ['src/**'],
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error('expected ok extraction');
+
+      expect(res.patch.length).toBeGreaterThan(0);
+      expect(res.changedAllowedPaths).toEqual([
+        'src/ leading.txt',
+        'src/another trailing ',
+        'src/trailing space.txt ',
+      ]);
+      const touched = assertPatchTouchesOnlyAllowedPaths(res.patch, ['src/**']);
+      expect(touched).toEqual([
+        'src/ leading.txt',
+        'src/another trailing ',
+        'src/trailing space.txt ',
+      ]);
+    } finally {
+      await c1.cleanup();
+    }
+
+    // Isolated deletion of ONLY 'src/another trailing '
+    const c2 = await materializeDetachedBaseCheckout({ targetRepository: wsRepo, baseSha: wsSha });
+    try {
+      await rm(path.join(c2.checkoutPath, 'src', 'another trailing '));
+      const delOnly = extractFilteredCandidatePatch({
+        checkoutPath: c2.checkoutPath,
+        baseGitDir: c2.baseGitDir,
+        baseSha: wsSha,
+        allowedPaths: ['src/**'],
+      });
+      expect(delOnly.ok).toBe(true);
+      if (!delOnly.ok) throw new Error('expected ok extraction');
+      expect(delOnly.changedAllowedPaths).toEqual(['src/another trailing ']);
+      expect(assertPatchTouchesOnlyAllowedPaths(delOnly.patch, ['src/**'])).toEqual(['src/another trailing ']);
+    } finally {
+      await c2.cleanup();
+    }
+
+    // Rename header with trailing/leading whitespace must preserve spaces verbatim
+    const renameWsPatch = Buffer.from(
+      [
+        'diff --git a/src/file  b/src/ file ',
+        'similarity index 100%',
+        'rename from src/file ',
+        'rename to src/ file ',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(assertPatchTouchesOnlyAllowedPaths(renameWsPatch, ['src/**'])).toEqual([
+      'src/ file ',
+      'src/file ',
+    ]);
+  });
 });
