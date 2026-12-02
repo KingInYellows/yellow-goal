@@ -1,14 +1,16 @@
 # Operator runbook — committed-source capture (landed `main`)
 
-Local installable tarball of Graphite-merged `#41`. Not a public release.
+> Historical capture of the 0.2.0 tarball (the package is now 0.4.0). The version, pinned SHA-256 and HEAD below identify that artifact; do not swap in a newer version without retargeting the pack identity.
+
+Local installable tarball of merged PR `#41`. Not a public release.
 Not a registry publish. Not `npm run runner`. Not live execution. Not
 verified single-milestone execution completed. Do not rewrite ADR-0018.
 
 Landed trunk: `origin/main` `ec8f33ce94047088c332dee03b666d92a591981e`
 (unrelated `#42` CI allowlist, then `#43` runbook). Dest-mkdir leftover rollback remains
-Graphite-merged `#44` `3d658276cc89801ae6556e99349a43084c02e9dc`
+merged PR `#44` `3d658276cc89801ae6556e99349a43084c02e9dc`
 (same tree as reviewed `051e030`; ancestor of current `main`).
-Recorded pack identity remains Graphite-merged `#41`
+Recorded pack identity remains merged PR `#41`
 `6ac355f416b5f2ddaf9820b353d61b62b60b953d` (squash of packed origin
 `6c5e7548391a44205a99055575466b683614bf21`; same tree
 `bc9d332fe7cc47aeaeaebfcb22de8f95568a8cbd`).

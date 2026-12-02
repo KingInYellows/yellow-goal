@@ -1,6 +1,6 @@
 # PRD — GOAL Generator (self-hosted)
 
-**Status:** Draft v0.2 · **Owner:** KingInYellow · **Last updated:** 2026-09-19
+**Status:** Draft v0.2 (package 0.4.0; ADR-0020/0021 approval-gated real execution via Protocol v2) · **Owner:** KingInYellow · **Last updated:** 2026-12-02
 M0 is implemented and M1 is partial (see §12); the next named outcome is **verified single-milestone execution** (Yellow Harness), specified separately from M2/M3.
 **Source of truth.** This PRD governs scope. Component contracts live in [`.claude/specs/`](../.claude/specs/); architecture in [`../../docs/05-self-hosted-build-blueprint.md`](../../docs/05-self-hosted-build-blueprint.md); rationale in [`../../docs/06-fork-vs-build-decision.md`](../../docs/06-fork-vs-build-decision.md).
 
@@ -195,8 +195,9 @@ Phasing (see [ADR-0018](decisions/0018-verified-single-milestone-execution.md) a
    execution. Not verified single-milestone execution completed.
 6. **Still deferred:** live target-bound execution, Protocol v1 real-run capabilities,
    promoting scratch/`bypassPermissions` as an approved executor, and host/provider
-   integration semantics (yellow-plugins). Provider Protocol v1 remains stub-only today
-   (ADR-0017).
+   integration semantics (yellow-plugins). Provider Protocol v1 remains stub-only
+   (ADR-0017); real execution is Protocol v2 behind a single-use approval (ADR-0020,
+   as amended by ADR-0021).
 
 World state and acceptance status come from recorded check results with **observed**
 outcomes against identified candidate content, not from the worker's self-report.
@@ -208,8 +209,8 @@ outcomes against identified candidate content, not from the worker's self-report
 GitHub-via-`gh`) plus a plain-English goal and emits a schema-valid, tamper-evident, verified
 ZIP implementation packet (`repository-goal-packet@1`) containing reports, typed contracts, an
 append-only evidence ledger, bounded research records, a tailored master implementation prompt
-(default orchestration profile `claude-fable-opus-sonnet@1`: Fable 5 lead, Opus 5
-investigation/verification, Sonnet 5 implementation), validation plan, human gates, launch
+(default orchestration profile `claude-fable-opus-sonnet@2`, ADR-0023: Fable 5.1 lead, Opus 5.5
+investigation/verification, Sonnet 5.5 implementation, Haiku 5.5 evidence mapping), validation plan, human gates, launch
 scripts, manifest, and checksums. Compiler mode never mutates target repositories; unknown
 permission/orchestration profiles are rejected fail-closed; actual implementation, push, merge,
 deployment, and secret operations remain separate human-approved phases. Contract:

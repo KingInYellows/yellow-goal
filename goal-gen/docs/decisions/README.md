@@ -22,10 +22,11 @@ Template: [`_template.md`](_template.md).
 | [0012](0012-metrics-gate-vs-observed.md) | Success metrics: gate vs observed split | accepted |
 | [0013](0013-eval-tooling.md) | Eval tooling: Vitest + fast-check + promptfoo | accepted |
 | [0014](0014-defer-verifier-gaming-control.md) | Defer verifier-gaming control (test checksums) to M2 | accepted |
-| [0015](0015-compiler-provider-seams-and-failclosed-permissions.md) | Packet-compiler provider seams reuse `claude -p`; permission modes fail closed | accepted |
+| [0015](0015-compiler-provider-seams-and-failclosed-permissions.md) | Packet-compiler provider seams reuse `claude -p`; permission modes fail closed | superseded by [0023](0023-default-orchestration-profile-5-5.md) (default profile version only; rest stands) |
 | [0016](0016-ci-gates-and-tarball-installation.md) | CI gates in GitHub Actions; installation via npm tarball with a tsx bin shim | superseded by [0019](0019-operator-recipe-ci-gate.md) |
 | [0017](0017-provider-protocol-v1-stdio.md) | Provider Protocol v1 over installed stdio | accepted |
 | [0018](0018-verified-single-milestone-execution.md) | Verified single-milestone execution is a harness outcome, not a protocol expansion | accepted |
 | [0019](0019-operator-recipe-ci-gate.md) | Operator Path A/B recipe is a third CI gate | accepted |
 | [0020](0020-approval-gated-real-execution.md) | Approval-gated real execution (VS layer 4a): single-use, TTY-minted, hash-bound approvals | superseded by [0021](0021-fresh-approval-challenge-and-no-state-dir.md) |
 | [0021](0021-fresh-approval-challenge-and-no-state-dir.md) | Fresh per-ceremony approval challenge; no `--state-dir` on the real run | accepted |
+| [0023](0023-default-orchestration-profile-5-5.md) | Default orchestration profile moves to `claude-fable-opus-sonnet@2` | accepted |
