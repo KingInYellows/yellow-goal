@@ -23,6 +23,7 @@ import { RunApprovalError } from '../../backend/src/cli/errors';
 import type { RunManifest } from '../../backend/src/cli/run-manifest';
 import { AgxClaudeCodeExecutor, REAL_RUN_DENY_RULES } from '../../backend/src/executors/agx-claude-code-executor';
 import { ClaudeCodeExecutor } from '../../backend/src/executors/claude-code-executor';
+import { parseEnvelope } from '../../backend/src/executors/claude-process';
 import { createRealRunExecutor } from '../../backend/src/executors/real-run-executor';
 import type { Action } from '../../backend/src/planner/types';
 import type { Executor, RunContext } from '../../backend/src/types';
@@ -512,5 +513,26 @@ describe('legacy ClaudeCodeExecutor isolation & compatibility (TBX-R1 / GOAL-15)
     expect(failedRun.failureClass).toBeUndefined();
     expect(failedRun.turns).toBeUndefined();
     expect(failedRun.durationMs).toBeUndefined();
+  });
+});
+
+describe('parseEnvelope resilience (GOAL-15)', () => {
+  it('terminates on a lone closing brace and handles large unmatched closing-brace streams in linear time', () => {
+    expect(parseEnvelope('}')).toBeNull();
+    const start = Date.now();
+    expect(parseEnvelope('}'.repeat(200_000))).toBeNull();
+    expect(Date.now() - start).toBeLessThan(200);
+  });
+
+  it('rejects an invalid terminal result instead of falling back to an earlier valid result', () => {
+    const earlier = JSON.stringify(SUCCESS_ENVELOPE);
+    const invalidTerminal = JSON.stringify({ ...SUCCESS_ENVELOPE, total_cost_usd: -1 });
+    expect(parseEnvelope(`${earlier}\n${invalidTerminal}`)).toBeNull();
+    expect(parseEnvelope(`prefix ${earlier}\nbanner ${invalidTerminal} trailing`)).toBeNull();
+  });
+
+  it('extracts a valid result envelope wrapped in banner braces', () => {
+    const parsed = parseEnvelope(`banner { ${JSON.stringify(SUCCESS_ENVELOPE)} }`);
+    expect(parsed).toMatchObject({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.08 });
   });
 });

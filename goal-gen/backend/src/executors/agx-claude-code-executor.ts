@@ -18,7 +18,7 @@ import {
   DEFAULT_MAX_TURNS,
   DEFAULT_WORKER_COMMAND,
   parseEnvelope,
-  REAL_RUN_STDOUT_MAX_BYTES,
+  PROCESS_GROUP_STDOUT_MAX_BYTES,
   type ResultEnvelope,
   spawnClaude,
   type WorkerCommand,
@@ -355,7 +355,7 @@ export class AgxClaudeCodeExecutor implements Executor {
         status = 'failed';
         failureClass = 'malformed-output';
         stderr = res.stdoutTruncated
-          ? `${stderr}\n[executor] RUN_FAIL: stdout exceeded ${REAL_RUN_STDOUT_MAX_BYTES} bytes`.trim()
+          ? `${stderr}\n[executor] RUN_FAIL: stdout exceeded ${PROCESS_GROUP_STDOUT_MAX_BYTES} bytes`.trim()
           : `${stderr}\n[executor] RUN_FAIL: stdout was not a parseable result envelope (exit ${res.code})`.trim();
       } else {
         status = classify(envelope, res.code);

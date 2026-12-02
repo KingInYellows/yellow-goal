@@ -17,9 +17,9 @@ const GROUP_GONE_TIMEOUT_MS = 5_000;
 /** How often a live process-group worker's descendants are snapshotted (see `DescendantTracker`). */
 const DESCENDANT_SNAPSHOT_MS = 200;
 /** Process-group runs keep at most this much worker stdout (the result envelope is a few KiB); more is malformed. */
-export const REAL_RUN_STDOUT_MAX_BYTES = 8 * 1024 * 1024;
+export const PROCESS_GROUP_STDOUT_MAX_BYTES = 8 * 1024 * 1024;
 /** Process-group runs keep only this rolling tail of worker stderr. */
-const REAL_RUN_STDERR_TAIL_BYTES = 64 * 1024;
+const PROCESS_GROUP_STDERR_TAIL_BYTES = 64 * 1024;
 export const DEFAULT_MAX_TURNS = 10;
 
 /**
@@ -64,7 +64,7 @@ export interface SpawnResult {
   stderr: string;
   killReason: KillReason;
   spawnErrorMessage?: string;
-  /** Process-group runs: stdout exceeded `REAL_RUN_STDOUT_MAX_BYTES` and was cut off. */
+  /** Process-group runs: stdout exceeded `PROCESS_GROUP_STDOUT_MAX_BYTES` and was cut off. */
   stdoutTruncated?: boolean;
   /** Process-group runs: a process of the worker's group was still present after SIGKILL and the bounded wait. */
   processGroupSurvived?: boolean;
@@ -330,7 +330,7 @@ export function spawnClaude(
     let errBytes = 0;
     let stdoutTruncated = false;
     child.stdout?.on('data', (d: Buffer) => {
-      if (processGroup && outBytes + d.length > REAL_RUN_STDOUT_MAX_BYTES) {
+      if (processGroup && outBytes + d.length > PROCESS_GROUP_STDOUT_MAX_BYTES) {
         stdoutTruncated = true;
         return;
       }
@@ -340,8 +340,8 @@ export function spawnClaude(
     child.stderr?.on('data', (d: Buffer) => {
       err.push(d);
       errBytes += d.length;
-      if (processGroup && errBytes > 2 * REAL_RUN_STDERR_TAIL_BYTES) {
-        const tail = Buffer.concat(err).subarray(-REAL_RUN_STDERR_TAIL_BYTES);
+      if (processGroup && errBytes > 2 * PROCESS_GROUP_STDERR_TAIL_BYTES) {
+        const tail = Buffer.concat(err).subarray(-PROCESS_GROUP_STDERR_TAIL_BYTES);
         err = [tail];
         errBytes = tail.length;
       }
@@ -349,7 +349,7 @@ export function spawnClaude(
     const stdoutText = (): string => Buffer.concat(out).toString('utf8');
     const stderrText = (): string => {
       const all = Buffer.concat(err);
-      return (processGroup ? all.subarray(-REAL_RUN_STDERR_TAIL_BYTES) : all).toString('utf8');
+      return (processGroup ? all.subarray(-PROCESS_GROUP_STDERR_TAIL_BYTES) : all).toString('utf8');
     };
 
     let killReason: KillReason = 'none';
@@ -376,6 +376,7 @@ export function spawnClaude(
     // bounded wait is over, they are destroyed so 'close' fires, and the run fails as untrusted.
     let pipesHeld = false;
     let pipeTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     const tracker = new DescendantTracker(child.pid ?? -1, envToken);
     let snapshotTimer: ReturnType<typeof setInterval> | undefined;
     if (pgid !== undefined) {
@@ -392,6 +393,7 @@ export function spawnClaude(
       child.stdout?.on('data', snapshotOnOutput);
       child.stderr?.on('data', snapshotOnOutput);
       child.once('exit', () => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
         if (snapshotTimer) clearInterval(snapshotTimer);
         tracker.sweep();
         if (processGroupAlive(pgid)) signalProcessGroup(pgid, 'SIGKILL');
@@ -403,7 +405,7 @@ export function spawnClaude(
       });
     }
 
-    const timeoutTimer = setTimeout(() => escalate('timeout'), timeoutMs);
+    timeoutTimer = setTimeout(() => escalate('timeout'), timeoutMs);
     const onAbort = (): void => escalate('cancel');
     if (signal.aborted) onAbort();
     else signal.addEventListener('abort', onAbort, { once: true });
@@ -462,18 +464,34 @@ export function spawnClaude(
 
 /** JSON.parse the stdout; on failure, retry fallback strategies; null if still unparseable. */
 export function parseEnvelope(stdout: string): ResultEnvelope | null {
-  const tryParse = (text: string): ResultEnvelope | null => {
+  type ParseOutcome =
+    | { kind: 'valid'; envelope: ResultEnvelope }
+    | { kind: 'invalid-result' }
+    | { kind: 'other' };
+
+  const classifyJson = (text: string): ParseOutcome => {
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch {
-      return null;
+      return { kind: 'other' };
     }
     const v = ResultEnvelope.safeParse(parsed);
-    return v.success ? v.data : null;
+    if (v.success) return { kind: 'valid', envelope: v.data };
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).type === 'result'
+    ) {
+      return { kind: 'invalid-result' };
+    }
+    return { kind: 'other' };
   };
-  const direct = tryParse(stdout);
-  if (direct) return direct;
+
+  const direct = classifyJson(stdout);
+  if (direct.kind === 'valid') return direct.envelope;
+  if (direct.kind === 'invalid-result') return null;
 
   // Fix 6: Fallback strategy — claude may prepend a banner or emit multiple JSON objects.
   // First try the last non-empty line (the result envelope is typically the final line).
@@ -481,30 +499,42 @@ export function parseEnvelope(stdout: string): ResultEnvelope | null {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!.trim();
     if (line.length > 0) {
-      const fromLine = tryParse(line);
-      if (fromLine) return fromLine;
+      const fromLine = classifyJson(line);
+      if (fromLine.kind === 'valid') return fromLine.envelope;
+      if (fromLine.kind === 'invalid-result') return null;
       break; // only try the last non-empty line before falling back to brace-scan
     }
   }
 
-  // Last resort: find the last balanced top-level {...} block in stdout.
-  // Scan backwards from the final '}' to find its matching '{', respecting nesting.
-  let end = stdout.lastIndexOf('}');
-  while (end >= 0) {
-    let depth = 0;
-    let start = -1;
-    for (let i = end; i >= 0; i--) {
-      if (stdout[i] === '}') depth++;
-      else if (stdout[i] === '{') {
-        depth--;
-        if (depth === 0) { start = i; break; }
+  // Last resort: single-pass O(N) backward stack scan for JSON-object {...} blocks,
+  // checking the rightmost-ending outer objects first.
+  const closeStack: number[] = [];
+  const candidates: Array<{ start: number; end: number }> = [];
+  for (let i = stdout.length - 1; i >= 0; i--) {
+    const ch = stdout[i];
+    if (ch === '}') {
+      closeStack.push(i);
+    } else if (ch === '{' && closeStack.length > 0) {
+      const end = closeStack.pop()!;
+      // Only consider blocks whose first non-whitespace token is '"' (JSON object key).
+      let k = i + 1;
+      while (k < end && (stdout[k] === ' ' || stdout[k] === '\t' || stdout[k] === '\r' || stdout[k] === '\n')) {
+        k++;
+      }
+      if (k < end && stdout[k] === '"') {
+        while (candidates.length > 0) {
+          const prev = candidates[candidates.length - 1]!;
+          if (prev.start > i && prev.end < end) candidates.pop();
+          else break;
+        }
+        candidates.push({ start: i, end });
       }
     }
-    if (start >= 0) {
-      const candidate = tryParse(stdout.slice(start, end + 1));
-      if (candidate) return candidate;
-    }
-    end = stdout.lastIndexOf('}', end - 1);
+  }
+  for (const { start, end } of candidates) {
+    const res = classifyJson(stdout.slice(start, end + 1));
+    if (res.kind === 'valid') return res.envelope;
+    if (res.kind === 'invalid-result') return null;
   }
   return null;
 }
