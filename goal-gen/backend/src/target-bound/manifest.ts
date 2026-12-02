@@ -633,25 +633,108 @@ function wildcardSegmentToConservativeRegExp(seg: string): RegExp {
   return new RegExp(regex);
 }
 
+const MAX_BRACE_EXPANSIONS = 64;
+const MAX_BRACE_DEPTH = 16;
+
+function expandBraceAlternatives(input: string, maxExpansions = MAX_BRACE_EXPANSIONS): string[] | null {
+  let pos = 0;
+
+  function parseSequence(stopAtBraceTokens: boolean, depth: number): string[] | null {
+    if (depth > MAX_BRACE_DEPTH) {
+      return null;
+    }
+    let results: string[] = [''];
+    let literalStart = pos;
+
+    const appendText = (text: string): void => {
+      if (text.length === 0) return;
+      results = results.map((prefix) => prefix + text);
+    };
+
+    while (pos < input.length) {
+      const ch = input[pos]!;
+      if (ch === '{') {
+        appendText(input.slice(literalStart, pos));
+        pos += 1;
+        const groupChoices = parseBraceGroup(depth + 1);
+        if (groupChoices === null) {
+          return null;
+        }
+        if (results.length * groupChoices.length > maxExpansions) {
+          return null;
+        }
+        const combined: string[] = [];
+        for (const prefix of results) {
+          for (const choice of groupChoices) {
+            combined.push(prefix + choice);
+          }
+        }
+        results = combined;
+        literalStart = pos;
+      } else if (ch === '}' || (stopAtBraceTokens && ch === ',')) {
+        if (!stopAtBraceTokens) {
+          return null;
+        }
+        appendText(input.slice(literalStart, pos));
+        return results;
+      } else {
+        pos += 1;
+      }
+    }
+
+    if (stopAtBraceTokens) {
+      return null;
+    }
+    appendText(input.slice(literalStart, pos));
+    return results;
+  }
+
+  function parseBraceGroup(depth: number): string[] | null {
+    if (depth > MAX_BRACE_DEPTH) {
+      return null;
+    }
+    const alternatives: string[] = [];
+    while (true) {
+      const altResults = parseSequence(true, depth);
+      if (altResults === null) {
+        return null;
+      }
+      for (const item of altResults) {
+        alternatives.push(item);
+        if (alternatives.length > maxExpansions) {
+          return null;
+        }
+      }
+      if (pos >= input.length) {
+        return null;
+      }
+      const sep = input[pos]!;
+      pos += 1;
+      if (sep === '}') {
+        return alternatives;
+      }
+    }
+  }
+
+  const expanded = parseSequence(false, 0);
+  if (expanded === null || pos !== input.length) {
+    return null;
+  }
+  return expanded;
+}
+
 function segmentCanMatchDotGit(seg: string): boolean {
   if (seg === '.git') return true;
   if (seg === '*' || seg === '**') return false;
   if (!/[*?[\]{]/.test(seg)) return false;
-  if (seg.includes('{') && seg.includes('}')) {
-    const expanded = seg.replace(/\{([^{}]+)\}/g, (_, inner: string) =>
-      `(?:${inner.split(',').map((part) => wildcardSegmentToConservativeRegExp(part).source.slice(1, -1)).join('|')})`,
-    );
-    try {
-      if (new RegExp(`^${expanded}$`).test('.git')) return true;
-    } catch {
-      // fall through to glob check
-    }
+  if (seg.includes('{') || seg.includes('}')) {
+    return true;
   }
   return wildcardSegmentToConservativeRegExp(seg).test('.git');
 }
 
-function writeToolSpecifierTargetsDotGit(specifier: string): boolean {
-  let normalized = specifier.trim().replace(/\\/g, '/').toLowerCase();
+function expandedWriteSpecifierTargetsDotGit(specifier: string): boolean {
+  let normalized = specifier;
   while (normalized.startsWith('./') || normalized.startsWith('/')) {
     normalized = normalized.startsWith('./') ? normalized.slice(2) : normalized.slice(1);
   }
@@ -677,6 +760,28 @@ function writeToolSpecifierTargetsDotGit(specifier: string): boolean {
     matchesSingleAllowedPattern('.git/config', normalized) ||
     matchesSingleAllowedPattern('.git/hooks/pre-commit', normalized)
   );
+}
+
+function checkSpecifierWithBraces(candidate: string): boolean {
+  const expanded = expandBraceAlternatives(candidate);
+  if (expanded === null) {
+    return true;
+  }
+  return expanded.some((branch) => expandedWriteSpecifierTargetsDotGit(branch));
+}
+
+function writeToolSpecifierTargetsDotGit(specifier: string): boolean {
+  const trimmed = specifier.trim().toLowerCase();
+  if (/\\[{}]/.test(trimmed) || trimmed.endsWith('\\')) {
+    return true;
+  }
+  if (checkSpecifierWithBraces(trimmed.replace(/\\/g, '/'))) {
+    return true;
+  }
+  if (trimmed.includes('\\') && checkSpecifierWithBraces(trimmed.replace(/\\(.)/g, '$1'))) {
+    return true;
+  }
+  return false;
 }
 
 /**

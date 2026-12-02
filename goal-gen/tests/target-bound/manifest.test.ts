@@ -303,6 +303,48 @@ describe('target-bound manifest (TBX-R8, R9, R13)', () => {
     }
   });
 
+  it('rejects brace-with-slash, nested-brace, empty-alt, unbalanced, escaped, and cap-overflow .git write rules while allowing safe brace globs', () => {
+    const proof = createSandboxPreflightProof({
+      adapter: 'bwrap',
+      capabilities: { userns: true, pidns: true, netns: true },
+    });
+
+    expect(() =>
+      assertTargetBoundToolsAllowed(
+        [
+          'Write({src,tests}/**)',
+          'Edit({./src/**,./lib/**})',
+          'Write(src/{a,b}/*.ts)',
+          'MultiEdit({src,lib}/{index,main}.ts)',
+        ],
+        proof,
+      ),
+    ).not.toThrow();
+
+    for (const badBraceRule of [
+      'Write({.git/config,src/index.ts})',
+      'Write({.git*,src/**})',
+      'Edit({src/**,.git/**})',
+      'Write(src/{a,.git/config})',
+      'Write({a,{.git,b}})',
+      'Write({{.git},src})',
+      'Write(src/{a,{.git,b}}/file)',
+      'Write({,.git/config})',
+      'Write({.git,src)',
+      'Write(.git,src})',
+      'Write({{a,b})',
+      'Write(\\{.git,src\\})',
+      'Write(src/\\{a,b\\})',
+      'Write({.g,x}{it,y})',
+      'Write(src/{a,../.git/config})',
+      'Write(src\\**\\.git*)',
+      'Write(.g\\it)',
+      'Write({a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b})',
+    ]) {
+      expectCode(() => assertTargetBoundToolsAllowed([badBraceRule], proof), 'TOOLS_UNCONFINED');
+    }
+  });
+
   it('static scan: backend/src/target-bound/*.ts never names bypassPermissions, realRun, workerCommand, or worktree add', () => {
     const files = readdirSync(targetBoundDir).filter((f) => f.endsWith('.ts'));
     expect(files.length).toBeGreaterThanOrEqual(8);
