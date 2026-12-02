@@ -1,6 +1,6 @@
 # 0015 — Packet-compiler provider seams reuse `claude -p`; permission modes fail closed
 
-- Status: superseded by ADR-0023
+- Status: superseded by ADR-0023 (default profile version only; provider seams, deterministic resolution and fail-closed permission modes stand)
 - Date: 2026-08-22
 
 ## Context
