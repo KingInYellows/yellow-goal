@@ -7,7 +7,7 @@ and run every `npm` command from `goal-gen/`.
 
 What sits at this root and why:
 
-- `.github/workflows/ci.yml` — CI gates (typecheck / test / eval, tarball
+- `.github/workflows/ci.yml` — CI gates (merge-policy fixtures, typecheck / test / eval, tarball
   install smoke, operator recipe). Every step runs with `working-directory: goal-gen`.
 - `.github/workflows/release.yml` — on an annotated `v*` tag matching
   `goal-gen` `package.json`, re-runs the gates and attaches
@@ -27,8 +27,8 @@ What sits at this root and why:
   base branch. Use the repository merge check below before each merge.
 - `yellow-plugins.example.md` shows the per-checkout setup for yellow-review.
   Copy it to the ignored `yellow-plugins.local.md` when provisioning a review
-  checkout and verify the approver login. The cloud SessionStart hook seeds
-  the Phase 1 shadow setting only when no local config exists.
+  checkout and verify the approver login. The cloud SessionStart hook writes
+  `review_pipeline: workflow` into it only when no local config exists.
 - `docs/01`–`08` — research knowledge base that `goal-gen/docs/prd.md` (the
   product source of truth) and the specs cross-link to.
 - `HANDOFF-PROMPT.md` — superseded; provenance only.
@@ -45,8 +45,9 @@ enforces this with deny rules and a PreToolUse guard
 ## Merge approval
 
 Run the following from a trusted checkout of the default branch immediately
-before merging with yellow-review 4.0.0 or newer enabled in the Claude Code
-plugin cache. The check combines the shared merge-readiness
+before merging. The script needs yellow-review 4.0.0+ enabled in the Claude Code
+plugin cache; it checks only that the plugin is installed and enabled, not its
+version. The check combines the shared merge-readiness
 report with this repository's human approval policy.
 
 ```sh
