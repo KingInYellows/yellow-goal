@@ -6,7 +6,7 @@
 
 - Decision: `goal-gen/docs/decisions/0022-target-bound-verified-execution.md` (PR #151 / `GOAL-66`, ADR-0022)
 - Spec: `goal-gen/plans/specs/target-bound-verified-execution.md` (PR #151 / `GOAL-66`, `TBX-R3`, `TBX-R4`, `TBX-R5`, `TBX-R6`, `TBX-R35`)
-- Shell plan: `goal-gen/plans/shells/target-bound-verified-execution-02-sandbox-probe.md` (PR #151 / `GOAL-66`, `TBX-02`)
+- Shell plan: `goal-gen/plans/shells/target-bound-verified-execution-02-sandbox-probe.md` (PR #151 / `GOAL-68`, `TBX-02`)
 - Findings target: [`tests/spikes/sandbox-probe-findings.md`](../tests/spikes/sandbox-probe-findings.md)
 
 ## What this probe decides

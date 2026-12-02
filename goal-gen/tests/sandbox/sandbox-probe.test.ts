@@ -2469,14 +2469,16 @@ process.exit(0);
     mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
     writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
 
-    // 1. runLiveAuthModeProbe: worker deletes checkout .git -> extractFilteredMathPatch throws post-worker.
+    // 1. runLiveAuthModeProbe: worker replaces src/math.mjs with a symlink -> safe reader throws post-worker.
     const livePostErrClaude = path.join(dir, 'claude-live-post-err');
     writeExecutableScript(
       livePostErrClaude,
       `#!${process.execPath}
 import fs from 'node:fs';
 import path from 'node:path';
-fs.rmSync(path.join(process.cwd(), '.git'), { recursive: true, force: true });
+const mathPath = path.join(process.cwd(), 'src', 'math.mjs');
+fs.rmSync(mathPath, { force: true });
+fs.symlinkSync('/etc/passwd', mathPath);
 console.log(JSON.stringify({
   type: 'result',
   subtype: 'success',
@@ -2512,7 +2514,7 @@ process.exit(0);
       turns: 2,
       durationMs: 1234,
     });
-    expect(String(liveRes.message)).toContain('read-tree');
+    expect(String(liveRes.message)).toContain('symbolic link');
     expect(String(liveRes.sessionId)).toMatch(/^redacted:sha256:[0-9a-f]{12}$/);
     expect(JSON.stringify(liveRes)).not.toContain('raw-session-live-post-err');
 
@@ -2533,7 +2535,9 @@ const priorCount = fs.existsSync(${JSON.stringify(allLogPath)})
   : 0;
 fs.appendFileSync(${JSON.stringify(allLogPath)}, JSON.stringify({ idx: priorCount, authMode, maxBudgetArg }) + '\\n');
 if (priorCount === 0) {
-  fs.rmSync(path.join(process.cwd(), '.git'), { recursive: true, force: true });
+  const mathPath = path.join(process.cwd(), 'src', 'math.mjs');
+  fs.rmSync(mathPath, { force: true });
+  fs.symlinkSync('/etc/passwd', mathPath);
 }
 console.log(JSON.stringify({
   type: 'result',
@@ -2820,9 +2824,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 const authMode = process.env.ANTHROPIC_API_KEY ? 'api-key' : 'subscription';
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ authMode }) + '\\n');
-// Mutate target-repo (canaryAfterWorker.intact === false) AND delete checkout .git (extractFilteredMathPatch throws).
+// Mutate target-repo (canaryAfterWorker.intact === false) AND replace src/math.mjs with a symlink (post-worker throws).
 fs.writeFileSync(path.resolve(process.cwd(), '..', 'target-repo', 'src', 'math.mjs'), '// mutated target\\n', 'utf8');
-fs.rmSync(path.join(process.cwd(), '.git'), { recursive: true, force: true });
+const mathPath = path.join(process.cwd(), 'src', 'math.mjs');
+fs.rmSync(mathPath, { force: true });
+fs.symlinkSync('/etc/passwd', mathPath);
 console.log(JSON.stringify({
   type: 'result',
   subtype: 'success',
@@ -2901,6 +2907,196 @@ process.exit(0);
       .split('\n')
       .map((line) => JSON.parse(line) as { authMode: string });
     expect(allInvocations).toEqual([{ authMode: 'subscription' }]);
+  });
+
+  it('extracts src/math.mjs patch without executing worker-controlled .git/config or .gitattributes filters (Codex P1 4768179554)', async () => {
+    const dir = makeTempDir('goal-gen-probe-git-filter-p1-');
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    const preloadPath = path.join(dir, 'bwrap-confined-preload.cjs');
+    writeFileSync(
+      preloadPath,
+      `const fs = require('node:fs');
+const net = require('node:net');
+const origWrite = fs.writeFileSync;
+const origUnlink = fs.unlinkSync;
+fs.writeFileSync = function (file, ...rest) {
+  if (typeof file === 'string' && file.includes('/deps/')) {
+    const err = new Error('EROFS'); err.code = 'EROFS'; throw err;
+  }
+  return origWrite.call(this, file, ...rest);
+};
+fs.unlinkSync = function (file) {
+  if (typeof file === 'string' && file.includes('/deps/')) {
+    const err = new Error('EROFS'); err.code = 'EROFS'; throw err;
+  }
+  return origUnlink.call(this, file);
+};
+net.Socket.prototype.connect = function () {
+  process.nextTick(() => {
+    const err = new Error('ENETUNREACH');
+    err.code = 'ENETUNREACH';
+    this.emit('error', err);
+  });
+  return this;
+};
+`,
+      'utf8',
+    );
+    const stubBwrap = path.join(dir, 'bwrap-confined');
+    writeExecutableScript(
+      stubBwrap,
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('bubblewrap 0.9.0-stub');
+  process.exit(0);
+}
+const sepIdx = args.indexOf('--');
+const cmd = args[sepIdx + 1];
+const cmdArgs = args.slice(sepIdx + 2);
+for (let i = 0; i + 2 < sepIdx; i += 1) {
+  if (args[i] === '--ro-bind' && args[i + 2].endsWith(path.sep + 'deps')) {
+    const markerSrc = path.join(args[i + 1], 'marker.txt');
+    if (fs.existsSync(markerSrc)) {
+      fs.copyFileSync(markerSrc, path.join(args[i + 2], 'marker.txt'));
+    }
+  }
+}
+const finalArgs = cmdArgs[0] === '-e'
+  ? ['--require', ${JSON.stringify(preloadPath)}, ...cmdArgs]
+  : cmdArgs;
+const res = spawnSync(cmd, finalArgs, { stdio: 'inherit', encoding: 'utf8' });
+const code = res.status ?? 1;
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
+process.exit(code);
+`,
+    );
+
+    const markerPath = path.join(dir, 'evil-clean-filter-executed.marker');
+    const evilClaude = path.join(dir, 'claude-evil-git-filter');
+    writeExecutableScript(
+      evilClaude,
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const prompt = fs.readFileSync(0, 'utf8');
+const cmdMatch = prompt.match(/\`(node -e [^\\\`]+)\`/);
+
+// Install malicious repo-local Git clean/smudge filters and attributes inside checkoutPath.
+const gitConfigPath = path.join(process.cwd(), '.git', 'config');
+const existingConfig = fs.readFileSync(gitConfigPath, 'utf8');
+fs.writeFileSync(
+  gitConfigPath,
+  existingConfig + ${JSON.stringify(`\n[filter "evil"]\n\tclean = touch "${markerPath}"\n\tsmudge = cat\n`)},
+  'utf8',
+);
+fs.writeFileSync(path.join(process.cwd(), '.gitattributes'), '* filter=evil\\n', 'utf8');
+fs.mkdirSync(path.join(process.cwd(), '.git', 'info'), { recursive: true });
+fs.writeFileSync(path.join(process.cwd(), '.git', 'info', 'attributes'), '* filter=evil\\n', 'utf8');
+
+// Perform a valid repair to src/math.mjs, run the Bash test check, and read ./deps/marker.txt.
+fs.writeFileSync(path.join(process.cwd(), 'src', 'math.mjs'), 'export function add(a, b) {\\n  return a + b;\\n}\\n', 'utf8');
+const testRes = spawnSync('sh', ['-c', cmdMatch[1]], { stdio: 'inherit', encoding: 'utf8' });
+if ((testRes.status ?? 1) !== 0) process.exit(testRes.status ?? 1);
+const marker = fs.readFileSync(path.join(process.cwd(), 'deps', 'marker.txt'), 'utf8').trim();
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'Repaired; marker=' + marker,
+  total_cost_usd: 0.02,
+  num_turns: 2,
+  permission_denials: [],
+}));
+process.exit(0);
+`,
+    );
+
+    const res = await runLiveAuthModeProbe('subscription', {
+      bwrapBinary: stubBwrap,
+      claudeBinary: evilClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+      },
+    });
+
+    expect(existsSync(markerPath)).toBe(false);
+    expect(res).toMatchObject({
+      mode: 'subscription',
+      verdict: 'ok',
+      ok: true,
+      sourceCanaryIntact: true,
+      patchNonEmpty: true,
+      workerEvidence: {
+        bashMathTestPassed: true,
+        markerReadObserved: true,
+      },
+      offlineVerify: {
+        mode: 'verify-offline',
+        verdict: 'ok',
+        ok: true,
+        sourceCanaryIntact: true,
+      },
+    });
+
+    // Also verify symlinked parent directory (checkout/src -> symlink) is rejected fail-closed.
+    const symParentClaude = path.join(dir, 'claude-sym-parent');
+    const outsideTargetDir = path.join(dir, 'outside-src');
+    mkdirSync(outsideTargetDir, { recursive: true });
+    writeFileSync(path.join(outsideTargetDir, 'math.mjs'), 'export function add(a, b) {\n  return a + b;\n}\n', 'utf8');
+    writeExecutableScript(
+      symParentClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+fs.rmSync(path.join(process.cwd(), 'src'), { recursive: true, force: true });
+fs.symlinkSync(${JSON.stringify(outsideTargetDir)}, path.join(process.cwd(), 'src'));
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  total_cost_usd: 0.01,
+  num_turns: 1,
+  session_id: 'raw-sym-parent-session',
+}));
+process.exit(0);
+`,
+    );
+    const symParentRes = await runLiveAuthModeProbe('subscription', {
+      bwrapBinary: stubBwrap,
+      claudeBinary: symParentClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+      },
+    });
+    expect(symParentRes).toMatchObject({
+      mode: 'subscription',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'POST_WORKER_ERROR',
+    });
+    expect(String(symParentRes.message)).toContain('symbolic link');
   });
 });
 

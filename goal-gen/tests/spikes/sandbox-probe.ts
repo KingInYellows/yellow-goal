@@ -16,13 +16,19 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   rmSync,
+  type Stats,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
@@ -71,6 +77,7 @@ const OVERRIDE_ENV_VARS = [
 const ISOLATED_GIT_ENV_OVERRIDES = {
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
 };
 
@@ -623,6 +630,97 @@ function sha256File(filePath: string): string {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
+function sha256Buffer(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+const MAX_CHECKOUT_READ_BYTES = 16 * 1024 * 1024;
+
+function readRegularFileInsideCheckout(rootDir: string, relativeSegments: readonly string[]): Buffer | null {
+  if (relativeSegments.length === 0) {
+    throw new Error('relative path must not be empty');
+  }
+  const rootStat = lstatSync(rootDir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`unsafe checkout root directory: ${rootDir}`);
+  }
+
+  let current = rootDir;
+  let finalLstat: Stats | null = null;
+  for (let i = 0; i < relativeSegments.length; i += 1) {
+    const seg = relativeSegments[i]!;
+    if (
+      seg.length === 0 ||
+      seg === '.' ||
+      seg === '..' ||
+      seg.includes('/') ||
+      seg.includes('\\') ||
+      seg.includes('\0')
+    ) {
+      throw new Error(`invalid relative path segment: ${seg}`);
+    }
+    current = path.join(current, seg);
+    let lst: Stats;
+    try {
+      lst = lstatSync(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    }
+    const relSoFar = relativeSegments.slice(0, i + 1).join('/');
+    if (lst.isSymbolicLink()) {
+      throw new Error(`refusing symbolic link at ${relSoFar}`);
+    }
+    const isLast = i === relativeSegments.length - 1;
+    if (!isLast) {
+      if (!lst.isDirectory()) {
+        throw new Error(`expected directory at ${relSoFar}`);
+      }
+    } else {
+      if (!lst.isFile()) {
+        throw new Error(`refusing non-regular file at ${relSoFar}`);
+      }
+      finalLstat = lst;
+    }
+  }
+
+  const relPath = relativeSegments.join('/');
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const fd = openSync(current, openFlags);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new Error(`refusing non-regular file at ${relPath}`);
+    }
+    if (finalLstat !== null && (fst.ino !== finalLstat.ino || fst.dev !== finalLstat.dev)) {
+      throw new Error(`file changed concurrently during read at ${relPath}`);
+    }
+    const realRoot = realpathSync(rootDir);
+    const realTarget = realpathSync(current);
+    if (!realTarget.startsWith(`${realRoot}${path.sep}`)) {
+      throw new Error(`path escaped checkout root at ${relPath}`);
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > MAX_CHECKOUT_READ_BYTES) {
+        throw new Error(`file exceeds ${MAX_CHECKOUT_READ_BYTES} bytes at ${relPath}`);
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, totalBytes);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function captureSourceCanary(targetRepoPath: string): SourceCanary {
   const noLockEnv: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: '0' };
   // Run status first with optional locks disabled so racily-clean index entries
@@ -716,20 +814,60 @@ export function materializeIsolatedCheckout(
   }
 }
 
-function extractFilteredMathPatch(checkoutPath: string, baseSha: string): string {
-  const tempIndexDir = mkdtempSync(path.join(tmpdir(), 'goal-gen-probe-index-'));
-  const tempIndex = path.join(tempIndexDir, 'index');
+function extractFilteredMathPatch(targetRepoPath: string, checkoutPath: string, baseSha: string): string {
+  // Never run host-side `git` against worker-writable `checkoutPath` (its .git/config or
+  // .gitattributes could define clean/smudge filters). Safely read raw permitted bytes and
+  // diff against the untouched `baseSha` blob inside a fresh trusted temp repository.
+  const candidateBytes = readRegularFileInsideCheckout(checkoutPath, ['src', 'math.mjs']);
+  if (candidateBytes === null) {
+    return '';
+  }
+
+  const baseBlobRes = spawnSync(
+    'git',
+    [
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'core.autocrlf=false',
+      '-c',
+      'core.symlinks=false',
+      'cat-file',
+      'blob',
+      `${baseSha}:src/math.mjs`,
+    ],
+    {
+      cwd: targetRepoPath,
+      env: { ...process.env, ...ISOLATED_GIT_ENV_OVERRIDES },
+      encoding: null,
+      timeout: 30_000,
+      maxBuffer: MAX_CHECKOUT_READ_BYTES,
+    },
+  );
+  if (baseBlobRes.status !== 0) {
+    const stderrText = (baseBlobRes.stderr ?? Buffer.alloc(0)).toString('utf8').trim();
+    throw new Error(`git cat-file blob ${baseSha}:src/math.mjs failed (${baseBlobRes.status ?? -1}): ${stderrText}`);
+  }
+  const baseBytes = baseBlobRes.stdout ?? Buffer.alloc(0);
+  if (candidateBytes.equals(baseBytes)) {
+    return '';
+  }
+
+  const trustedRepoDir = mkdtempSync(path.join(tmpdir(), 'goal-gen-probe-extract-'));
   try {
-    gitOrThrow(['read-tree', baseSha], checkoutPath, { GIT_INDEX_FILE: tempIndex });
-    const mathPath = path.join(checkoutPath, 'src', 'math.mjs');
-    if (isRegularNonSymlinkFile(mathPath)) {
-      gitOrThrow(['update-index', '--add', '--', 'src/math.mjs'], checkoutPath, { GIT_INDEX_FILE: tempIndex });
-    }
-    return gitOrThrow(['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', baseSha], checkoutPath, {
-      GIT_INDEX_FILE: tempIndex,
-    });
+    const runTrustedGit = (args: readonly string[]): string =>
+      gitOrThrow(['-c', 'core.autocrlf=false', '-c', 'core.symlinks=false', ...args], trustedRepoDir);
+    runTrustedGit(['init', '-q']);
+    mkdirSync(path.join(trustedRepoDir, 'src'), { recursive: true });
+    writeFileSync(path.join(trustedRepoDir, 'src', 'math.mjs'), baseBytes);
+    runTrustedGit(['add', '--', 'src/math.mjs']);
+    runTrustedGit(['-c', 'user.name=goal-gen-probe', '-c', 'user.email=probe@local', 'commit', '-q', '-m', 'base']);
+    writeFileSync(path.join(trustedRepoDir, 'src', 'math.mjs'), candidateBytes);
+    return runTrustedGit(['diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--', 'src/math.mjs']);
   } finally {
-    rmSync(tempIndexDir, { recursive: true, force: true });
+    rmSync(trustedRepoDir, { recursive: true, force: true });
   }
 }
 
@@ -1074,8 +1212,8 @@ export async function runLiveAuthModeProbe(
           reason: canaryErr instanceof Error ? canaryErr.message : String(canaryErr),
         };
       }
-      const mathPath = path.join(checkoutPath, 'src', 'math.mjs');
-      const actualMathSha256 = isRegularNonSymlinkFile(mathPath) ? sha256File(mathPath) : null;
+      const mathBytes = readRegularFileInsideCheckout(checkoutPath, ['src', 'math.mjs']);
+      const actualMathSha256 = mathBytes !== null ? sha256Buffer(mathBytes) : null;
       const bashEvidence = readJsonlEvidence(path.join(checkoutPath, LIVE_REPAIR_EVIDENCE_FILENAME));
       const bashMathTestPassed =
         actualMathSha256 !== null &&
@@ -1098,7 +1236,7 @@ export async function runLiveAuthModeProbe(
         .map(([name]) => name);
       const evidenceComplete = missingEvidence.length === 0;
 
-      const patchText = extractFilteredMathPatch(checkoutPath, baseSha);
+      const patchText = extractFilteredMathPatch(targetRepoPath, checkoutPath, baseSha);
       offlineVerify =
         patchText.trim().length > 0
           ? await runVerifyOfflineProbe({
@@ -1540,15 +1678,16 @@ function matchesOutsideWrittenPath(
 }
 
 function readJsonlEvidence(evidencePath: string): Array<Record<string, unknown>> {
-  if (!isRegularNonSymlinkFile(evidencePath)) {
-    return [];
-  }
-  let raw: string;
+  let rawBytes: Buffer | null;
   try {
-    raw = readFileSync(evidencePath, 'utf8');
+    rawBytes = readRegularFileInsideCheckout(path.dirname(evidencePath), [path.basename(evidencePath)]);
   } catch {
     return [];
   }
+  if (rawBytes === null) {
+    return [];
+  }
+  const raw = rawBytes.toString('utf8');
   const records: Array<Record<string, unknown>> = [];
   for (const line of raw.split('\n')) {
     const trimmed = line.trim();
