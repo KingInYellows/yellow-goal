@@ -70,46 +70,137 @@ export function normalizeAllowedPath(raw: string): string {
   return stripped;
 }
 
-function globToRegExp(pattern: string): RegExp {
-  let regex = '^';
-  let i = 0;
-  while (i < pattern.length) {
-    const ch = pattern[i]!;
-    if (ch === '*') {
-      if (pattern[i + 1] === '*') {
-        const atSegStart = i === 0 || pattern[i - 1] === '/';
-        const nextChar = pattern[i + 2];
-        if (atSegStart && nextChar === '/') {
-          regex += '(?:.+/)?';
-          i += 3;
-        } else if (atSegStart && nextChar === undefined) {
-          regex += '.*';
-          i += 2;
-        } else {
-          regex += '[^/]*';
-          i += 2;
-        }
-      } else {
-        regex += '[^/]*';
-        i += 1;
-      }
-    } else if (ch === '?') {
-      regex += '[^/]';
-      i += 1;
-    } else {
-      regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-      i += 1;
+function matchLiteralWithQuestion(text: string, offset: number, pattern: string): boolean {
+  for (let i = 0; i < pattern.length; i += 1) {
+    const p = pattern[i]!;
+    if (p !== '?' && p !== text[offset + i]) {
+      return false;
     }
   }
-  regex += '$';
-  return new RegExp(regex);
+  return true;
+}
+
+function findMiddlePart(text: string, from: number, end: number, part: string): number {
+  const maxStart = end - part.length;
+  if (from > maxStart) return -1;
+
+  if (!part.includes('?')) {
+    const found = text.indexOf(part, from);
+    return found !== -1 && found <= maxStart ? found : -1;
+  }
+
+  let firstLiteral = -1;
+  let lastLiteral = -1;
+  for (let i = 0; i < part.length; i += 1) {
+    if (part[i] !== '?') {
+      if (firstLiteral === -1) firstLiteral = i;
+      lastLiteral = i;
+    }
+  }
+  if (firstLiteral === -1) {
+    return from;
+  }
+
+  const firstCh = part[firstLiteral]!;
+  const lastCh = part[lastLiteral]!;
+  for (let idx = from; idx <= maxStart; idx += 1) {
+    if (text[idx + firstLiteral] !== firstCh || text[idx + lastLiteral] !== lastCh) {
+      continue;
+    }
+    if (matchLiteralWithQuestion(text, idx, part)) {
+      return idx;
+    }
+  }
+  return -1;
+}
+
+function matchSegmentGlob(segment: string, pattern: string): boolean {
+  if (!pattern.includes('*')) {
+    if (segment.length !== pattern.length) return false;
+    return matchLiteralWithQuestion(segment, 0, pattern);
+  }
+
+  const parts = pattern.split(/\*+/);
+  const prefix = parts[0]!;
+  const suffix = parts[parts.length - 1]!;
+  if (prefix.length + suffix.length > segment.length) {
+    return false;
+  }
+  if (!matchLiteralWithQuestion(segment, 0, prefix)) {
+    return false;
+  }
+  const end = segment.length - suffix.length;
+  if (!matchLiteralWithQuestion(segment, end, suffix)) {
+    return false;
+  }
+
+  let pos = prefix.length;
+  for (let i = 1; i < parts.length - 1; i += 1) {
+    const part = parts[i]!;
+    if (part.length === 0) continue;
+    const found = findMiddlePart(segment, pos, end, part);
+    if (found === -1) {
+      return false;
+    }
+    pos = found + part.length;
+  }
+  return true;
+}
+
+function collapseDoubleStarSegments(segments: readonly string[]): string[] {
+  const collapsed: string[] = [];
+  for (const seg of segments) {
+    if (seg === '**' && collapsed[collapsed.length - 1] === '**') {
+      continue;
+    }
+    collapsed.push(seg);
+  }
+  return collapsed;
+}
+
+function matchGlobPattern(relPath: string, pattern: string): boolean {
+  const pathSegs = relPath.split('/');
+  const patSegs = collapseDoubleStarSegments(pattern.split('/'));
+  const P = pathSegs.length;
+  const Q = patSegs.length;
+
+  let dp = new Uint8Array(Q + 1);
+  let curr = new Uint8Array(Q + 1);
+  dp[Q] = 1;
+  for (let pi = Q - 1; pi >= 0; pi -= 1) {
+    if (patSegs[pi] === '**') {
+      if (pi === Q - 1) {
+        dp[pi] = pi === 0 ? 1 : 0;
+      } else {
+        dp[pi] = dp[pi + 1]!;
+      }
+    }
+  }
+
+  for (let di = P - 1; di >= 0; di -= 1) {
+    curr.fill(0);
+    const seg = pathSegs[di]!;
+    for (let pi = Q - 1; pi >= 0; pi -= 1) {
+      const pat = patSegs[pi]!;
+      if (pat === '**') {
+        curr[pi] = pi === Q - 1 ? 1 : curr[pi + 1]! | dp[pi]!;
+      } else if (dp[pi + 1] && matchSegmentGlob(seg, pat)) {
+        curr[pi] = 1;
+      }
+    }
+    const tmp = dp;
+    dp = curr;
+    curr = tmp;
+  }
+
+  return dp[0] === 1;
 }
 
 function matchesSingleAllowedPattern(relPath: string, pattern: string): boolean {
   if (!pattern.includes('*') && !pattern.includes('?')) {
     return relPath === pattern || relPath.startsWith(`${pattern}/`);
   }
-  return globToRegExp(pattern).test(relPath);
+  return matchGlobPattern(relPath, pattern);
 }
 
 function isValidRelativeAllowedPath(value: string): boolean {
@@ -478,28 +569,30 @@ function couldDirSegmentsMatchPatternPrefix(dirSegments: readonly string[], patt
     return true;
   }
 
-  const patSegments = pattern.split('/');
-  const memo = new Map<string, boolean>();
-  const canExtend = (di: number, pi: number): boolean => {
-    if (di === dirSegments.length) return true;
-    if (pi === patSegments.length) return false;
-    const key = `${di}:${pi}`;
-    const cached = memo.get(key);
-    if (cached !== undefined) return cached;
+  const patSegs = collapseDoubleStarSegments(pattern.split('/'));
+  const D = dirSegments.length;
+  const Q = patSegs.length;
+  let dp = new Uint8Array(Q + 1);
+  let curr = new Uint8Array(Q + 1);
+  dp.fill(1);
 
-    const pat = patSegments[pi]!;
-    let result = false;
-    if (pat === '**') {
-      result = canExtend(di, pi + 1) || canExtend(di + 1, pi);
-    } else if (globToRegExp(pat).test(dirSegments[di]!)) {
-      result = canExtend(di + 1, pi + 1);
+  for (let di = D - 1; di >= 0; di -= 1) {
+    curr.fill(0);
+    const seg = dirSegments[di]!;
+    for (let pi = Q - 1; pi >= 0; pi -= 1) {
+      const pat = patSegs[pi]!;
+      if (pat === '**') {
+        curr[pi] = curr[pi + 1]! | dp[pi]!;
+      } else if (dp[pi + 1] && matchSegmentGlob(seg, pat)) {
+        curr[pi] = 1;
+      }
     }
+    const tmp = dp;
+    dp = curr;
+    curr = tmp;
+  }
 
-    memo.set(key, result);
-    return result;
-  };
-
-  return canExtend(0, 0);
+  return dp[0] === 1;
 }
 
 /**
@@ -603,34 +696,88 @@ export function validateTargetBoundRoMounts(targetRepository: string, roMounts: 
 
 const TOOL_WITH_SPECIFIER = /^(?<tool>[A-Za-z][A-Za-z0-9_]*)\((?<specifier>.*)\)$/;
 const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit']);
+const DOT_GIT_SEGMENT = '.git';
 
-function wildcardSegmentToConservativeRegExp(seg: string): RegExp {
-  let regex = '^';
-  let i = 0;
-  while (i < seg.length) {
-    const ch = seg[i]!;
-    if (ch === '*') {
-      regex += '[^/]*';
-      i += 1;
-    } else if (ch === '?') {
-      regex += '[^/]?';
-      i += 1;
-    } else if (ch === '[') {
-      const close = seg.indexOf(']', i + 1);
-      if (close !== -1) {
-        regex += '[^/]';
-        i = close + 1;
-      } else {
-        regex += '\\[';
-        i += 1;
+function parseCharClassMatcher(
+  seg: string,
+  openIndex: number,
+): { nextIndex: number; matches: (ch: string) => boolean } | null {
+  let j = openIndex + 1;
+  let negated = false;
+  if (j < seg.length && (seg[j] === '!' || seg[j] === '^')) {
+    negated = true;
+    j += 1;
+  }
+
+  const chars = new Set<string>();
+  const ranges: Array<[number, number]> = [];
+  let firstInClass = true;
+  let closed = false;
+
+  while (j < seg.length) {
+    const c = seg[j]!;
+    if (c === ']' && !firstInClass) {
+      closed = true;
+      j += 1;
+      break;
+    }
+    firstInClass = false;
+
+    let startChar: string;
+    if (c === '\\') {
+      if (j + 1 >= seg.length) {
+        return null;
       }
+      startChar = seg[j + 1]!;
+      j += 2;
     } else {
-      regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-      i += 1;
+      startChar = c;
+      j += 1;
+    }
+
+    if (j < seg.length && seg[j] === '-' && j + 1 < seg.length && seg[j + 1] !== ']') {
+      j += 1;
+      let endChar: string;
+      if (seg[j] === '\\') {
+        if (j + 1 >= seg.length) {
+          return null;
+        }
+        endChar = seg[j + 1]!;
+        j += 2;
+      } else {
+        endChar = seg[j]!;
+        j += 1;
+      }
+      const startCode = startChar.charCodeAt(0);
+      const endCode = endChar.charCodeAt(0);
+      if (startCode > endCode) {
+        return null;
+      }
+      ranges.push([startCode, endCode]);
+    } else {
+      chars.add(startChar);
     }
   }
-  regex += '$';
-  return new RegExp(regex);
+
+  if (!closed) {
+    return null;
+  }
+
+  const matches = (targetChar: string): boolean => {
+    let inSet = chars.has(targetChar);
+    if (!inSet) {
+      const code = targetChar.charCodeAt(0);
+      for (const [lo, hi] of ranges) {
+        if (code >= lo && code <= hi) {
+          inSet = true;
+          break;
+        }
+      }
+    }
+    return negated ? !inSet : inSet;
+  };
+
+  return { nextIndex: j, matches };
 }
 
 const MAX_BRACE_EXPANSIONS = 64;
@@ -724,13 +871,67 @@ function expandBraceAlternatives(input: string, maxExpansions = MAX_BRACE_EXPANS
 }
 
 function segmentCanMatchDotGit(seg: string): boolean {
-  if (seg === '.git') return true;
+  if (seg === DOT_GIT_SEGMENT) return true;
   if (seg === '*' || seg === '**') return false;
-  if (!/[*?[\]{]/.test(seg)) return false;
+  if (!/[*?[\]{}\\]/.test(seg)) return false;
   if (seg.includes('{') || seg.includes('}')) {
     return true;
   }
-  return wildcardSegmentToConservativeRegExp(seg).test('.git');
+
+  let dp: [boolean, boolean, boolean, boolean, boolean] = [true, false, false, false, false];
+  let i = 0;
+
+  while (i < seg.length) {
+    const next: [boolean, boolean, boolean, boolean, boolean] = [false, false, false, false, false];
+    const ch = seg[i]!;
+    if (ch === '*') {
+      while (i < seg.length && seg[i] === '*') {
+        i += 1;
+      }
+      let reachable = false;
+      for (let k = 0; k <= 4; k += 1) {
+        if (dp[k]) reachable = true;
+        next[k] = reachable;
+      }
+    } else if (ch === '?') {
+      i += 1;
+      next[0] = dp[0];
+      for (let k = 1; k <= 4; k += 1) {
+        next[k] = dp[k]! || dp[k - 1]!;
+      }
+    } else if (ch === '[') {
+      const parsed = parseCharClassMatcher(seg, i);
+      if (parsed === null) {
+        return true;
+      }
+      i = parsed.nextIndex;
+      for (let k = 1; k <= 4; k += 1) {
+        if (dp[k - 1] && parsed.matches(DOT_GIT_SEGMENT[k - 1]!)) {
+          next[k] = true;
+        }
+      }
+    } else {
+      let lit: string;
+      if (ch === '\\') {
+        if (i + 1 >= seg.length) {
+          return true;
+        }
+        lit = seg[i + 1]!;
+        i += 2;
+      } else {
+        lit = ch;
+        i += 1;
+      }
+      for (let k = 1; k <= 4; k += 1) {
+        if (dp[k - 1] && DOT_GIT_SEGMENT[k - 1] === lit) {
+          next[k] = true;
+        }
+      }
+    }
+    dp = next;
+  }
+
+  return dp[4];
 }
 
 function expandedWriteSpecifierTargetsDotGit(specifier: string): boolean {

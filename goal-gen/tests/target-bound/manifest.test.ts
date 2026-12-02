@@ -345,6 +345,78 @@ describe('target-bound manifest (TBX-R8, R9, R13)', () => {
     }
   });
 
+  it('handles conservative character classes, unclosed brackets, and negated ranges without .git bypasses', () => {
+    const proof = createSandboxPreflightProof({
+      adapter: 'bwrap',
+      capabilities: { userns: true, pidns: true, netns: true },
+    });
+
+    for (const badClassRule of [
+      'Write([.]git)',
+      'Write(.g[a-z]t)',
+      'Write(.g[!a]t)',
+      'Write(.g[^a]t)',
+      'Write([].]git)',
+      'Write([.-0]git)',
+      'Write(.g[it)',
+      'Write(src/[unclosed)',
+      'Write(.g[z-a]t)',
+    ]) {
+      expectCode(() => assertTargetBoundToolsAllowed([badClassRule], proof), 'TOOLS_UNCONFINED');
+    }
+
+    expect(() =>
+      assertTargetBoundToolsAllowed(['Write([a-z]git)', 'Write([a-z]*)', 'Write(src/[0-9].ts)'], proof),
+    ).not.toThrow();
+  });
+
+  it('bounds adversarial repeated-wildcard, *?*, **/**/**, and brace-amplified checks under 50ms (no ReDoS)', () => {
+    const proof = createSandboxPreflightProof({
+      adapter: 'bwrap',
+      capabilities: { userns: true, pidns: true, netns: true },
+    });
+
+    const measureMs = (fn: () => void): number => {
+      const start = performance.now();
+      fn();
+      return performance.now() - start;
+    };
+
+    const allowedRules = [
+      `Write(${'*'.repeat(200)}x)`,
+      `Write(${'*?'.repeat(35)}x)`,
+      `Write(${'*'.repeat(45)}${'{a,b}'.repeat(6)}\\x)`,
+    ];
+    for (const rule of allowedRules) {
+      const elapsed = measureMs(() => assertTargetBoundToolsAllowed([rule], proof));
+      expect(elapsed, rule).toBeLessThan(50);
+    }
+
+    const rejectedElapsed = measureMs(() =>
+      expectCode(() => assertTargetBoundToolsAllowed([`Write(${'*'.repeat(200)}.git)`], proof), 'TOOLS_UNCONFINED'),
+    );
+    expect(rejectedElapsed).toBeLessThan(50);
+
+    const repeatedStars = `${'*'.repeat(200)}x`;
+    const pathElapsed = measureMs(() => {
+      expect(isPathAllowed('.git', [repeatedStars])).toBe(false);
+      expect(isPathAllowed('src/index.ts', [repeatedStars])).toBe(false);
+      expect(isPathAllowed(`src/${'a'.repeat(200)}y`, [`src/${repeatedStars}`])).toBe(false);
+      expect(isPathAllowed(`src/${'a'.repeat(200)}x`, [`src/${repeatedStars}`])).toBe(true);
+      expect(isPathAllowed(`src/${'a'.repeat(70)}y`, [`src/${'*?'.repeat(35)}x`])).toBe(false);
+      expect(isPathAllowed(`src/${'a'.repeat(70)}x`, [`src/${'*?'.repeat(35)}x`])).toBe(true);
+      expect(isPathAllowed(`src/${'a/'.repeat(30)}y`, [`src/${'**/'.repeat(30)}x`])).toBe(false);
+      expect(isPathAllowed(`src/${'a/'.repeat(30)}x`, [`src/${'**/'.repeat(30)}x`])).toBe(true);
+      expect(
+        couldDirectoryContainAllowedPaths(`src/${'a/'.repeat(25)}dir`, [`src/${'**/'.repeat(30)}x`]),
+      ).toBe(true);
+      expect(
+        couldDirectoryContainAllowedPaths(`src/${'a'.repeat(70)}y`, [`src/${'*?'.repeat(35)}x`]),
+      ).toBe(false);
+    });
+    expect(pathElapsed).toBeLessThan(50);
+  });
+
   it('static scan: backend/src/target-bound/*.ts never names bypassPermissions, realRun, workerCommand, or worktree add', () => {
     const files = readdirSync(targetBoundDir).filter((f) => f.endsWith('.ts'));
     expect(files.length).toBeGreaterThanOrEqual(8);
