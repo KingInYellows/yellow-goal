@@ -359,13 +359,12 @@ export async function materializeDetachedBaseCheckout(
     if (!statSync(checkoutGitDir).isDirectory()) {
       throw new Error('initialized checkout is missing .git directory');
     }
-    const checkoutInfoDir = path.join(checkoutGitDir, 'info');
-    mkdirSync(checkoutInfoDir, { recursive: true, mode: 0o700 });
-    writeFileSync(
-      path.join(checkoutInfoDir, 'attributes'),
-      '* -text -crlf -eol -filter -ident -working-tree-encoding\n',
-      'utf8',
-    );
+    const rawAttributesContent = '* -text -crlf -eol -filter -ident -working-tree-encoding\n';
+    for (const gitDir of [checkoutGitDir, baseGitDir]) {
+      const infoDir = path.join(gitDir, 'info');
+      mkdirSync(infoDir, { recursive: true, mode: 0o700 });
+      writeFileSync(path.join(infoDir, 'attributes'), rawAttributesContent, 'utf8');
+    }
     writeFileSync(path.join(checkoutGitDir, 'shallow'), `${baseSha}\n`, 'utf8');
     runGitUtf8OrThrow(['-c', 'core.autocrlf=false', 'checkout', '-q', '--detach', baseSha], checkoutPath);
     runGitUtf8OrThrow([`--git-dir=${baseGitDir}`, 'update-ref', '--no-deref', 'HEAD', baseSha], root);

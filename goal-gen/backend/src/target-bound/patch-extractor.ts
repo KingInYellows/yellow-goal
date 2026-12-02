@@ -290,6 +290,8 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
     const statusRes = runTargetBoundGit(
       [
         '-c',
+        'core.autocrlf=false',
+        '-c',
         'core.quotePath=false',
         '-c',
         'core.excludesFile=/dev/null',
@@ -528,6 +530,8 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
     const diffRes = runTargetBoundGitBuffer(
       [
         '-c',
+        'core.autocrlf=false',
+        '-c',
         'diff.noprefix=false',
         '-c',
         'diff.mnemonicPrefix=false',
@@ -556,7 +560,18 @@ export function extractFilteredCandidatePatch(input: ExtractCandidatePatchInput)
     }
 
     const changedRes = runTargetBoundGit(
-      ['-c', 'core.quotePath=false', 'diff', '--cached', '--name-only', '--no-renames', '-z', input.baseSha],
+      [
+        '-c',
+        'core.autocrlf=false',
+        '-c',
+        'core.quotePath=false',
+        'diff',
+        '--cached',
+        '--name-only',
+        '--no-renames',
+        '-z',
+        input.baseSha,
+      ],
       canonCheckout,
       { env: extractEnv },
     );
@@ -876,9 +891,13 @@ export function assertPatchTouchesOnlyAllowedPaths(patch: Buffer, allowedPaths: 
 
   const probeDir = mkdtempSync(path.join(tmpdir(), 'goal-gen-patch-check-'));
   try {
-    const numstat = runTargetBoundGitBuffer(['-c', 'core.quotePath=false', 'apply', '--numstat', '-z'], probeDir, {
-      input: patch,
-    });
+    const numstat = runTargetBoundGitBuffer(
+      ['-c', 'core.autocrlf=false', '-c', 'core.quotePath=false', 'apply', '--numstat', '-z'],
+      probeDir,
+      {
+        input: patch,
+      },
+    );
     if (numstat.status !== 0) {
       throw new ObservedFixtureError(
         'BUNDLE_INVALID',

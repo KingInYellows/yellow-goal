@@ -173,6 +173,9 @@ describe('target-bound checkout & SourceCanary (TBX-R14, R15)', () => {
 
     const handle = await materializeDetachedBaseCheckout({ targetRepository: attrRepo, baseSha: attrSha });
     try {
+      const expectedAttrs = '* -text -crlf -eol -filter -ident -working-tree-encoding\n';
+      expect(await readFile(path.join(handle.checkoutPath, '.git', 'info', 'attributes'), 'utf8')).toBe(expectedAttrs);
+      expect(await readFile(path.join(handle.baseGitDir, 'info', 'attributes'), 'utf8')).toBe(expectedAttrs);
       expect(await readFile(path.join(handle.checkoutPath, 'sub', 'raw.txt'), 'utf8')).toBe('a\nb\n$Id$\n');
       expect(await readFile(path.join(handle.checkoutPath, 'sub', 'raw.enc'), 'utf8')).toBe('utf8-blob\n');
     } finally {

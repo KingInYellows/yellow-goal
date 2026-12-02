@@ -10,10 +10,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ObservedFixtureError } from '../../backend/src/cli/errors';
+import { createSandboxPreflightProof, type SandboxAdapter } from '../../backend/src/sandbox/types';
 import {
   assertPatchTouchesOnlyAllowedPaths,
   extractFilteredCandidatePatch,
   materializeDetachedBaseCheckout,
+  verifyTargetBoundPatch,
 } from '../../backend/src/target-bound';
 
 function runGit(repo: string, args: string[]): string {
@@ -573,5 +575,114 @@ describe('filtered candidate.patch extractor (TBX-R16, R17)', () => {
       'src/ file ',
       'src/file ',
     ]);
+  });
+
+  it('does not falsely report untouched .gitattributes-filtered out-of-scope files in outOfScopeChanges and verifies clean patch', async () => {
+    const attrRepo = path.join(tempDir, 'attr-oos-repo');
+    await mkdir(path.join(attrRepo, 'allowed'), { recursive: true });
+    await writeFile(
+      path.join(attrRepo, '.gitattributes'),
+      '*.txt text eol=crlf\n*.u16 working-tree-encoding=UTF-16LE\n*.id ident\n',
+      'utf8',
+    );
+    await writeFile(path.join(attrRepo, 'allowed', 'ok.txt'), 'ok-v1\n', 'utf8');
+    await writeFile(path.join(attrRepo, 'doc.u16'), Buffer.from('encoded-doc\n', 'utf16le'));
+
+    runGit(attrRepo, ['init', '-q']);
+    runGit(attrRepo, ['add', '.gitattributes', 'allowed/ok.txt', 'doc.u16']);
+
+    const hashRawBlob = (bytes: Buffer, targetRel: string): void => {
+      const hashed = spawnSync('git', ['-C', attrRepo, 'hash-object', '-w', '--stdin'], {
+        input: bytes,
+        encoding: 'utf8',
+      });
+      if (hashed.status !== 0) {
+        throw new Error(`hash-object failed: ${hashed.stderr}`);
+      }
+      const oid = hashed.stdout.trim();
+      runGit(attrRepo, ['update-index', '--add', '--cacheinfo', `100644,${oid},${targetRel}`]);
+    };
+
+    const rawCrlf = Buffer.from('raw-crlf-1\r\nraw-crlf-2\r\n', 'utf8');
+    await writeFile(path.join(attrRepo, 'crlf.txt'), rawCrlf);
+    hashRawBlob(rawCrlf, 'crlf.txt');
+
+    const rawIdent = Buffer.from('$Id: 0123456789abcdef0123456789abcdef01234567 $\n', 'utf8');
+    await writeFile(path.join(attrRepo, 'test.id'), rawIdent);
+    hashRawBlob(rawIdent, 'test.id');
+
+    runGit(attrRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'attr-oos-init']);
+    const attrSha = runGit(attrRepo, ['rev-parse', 'HEAD']);
+
+    const checkout = await materializeDetachedBaseCheckout({ targetRepository: attrRepo, baseSha: attrSha });
+    try {
+      await writeFile(path.join(checkout.checkoutPath, 'allowed', 'ok.txt'), 'ok-v2\n', 'utf8');
+
+      const extracted = extractFilteredCandidatePatch({
+        checkoutPath: checkout.checkoutPath,
+        baseGitDir: checkout.baseGitDir,
+        baseSha: attrSha,
+        allowedPaths: ['allowed/**'],
+      });
+      expect(extracted.ok).toBe(true);
+      if (!extracted.ok) throw new Error('expected ok extraction');
+
+      expect(extracted.outOfScopeChanges).toEqual([]);
+      expect(extracted.changedAllowedPaths).toEqual(['allowed/ok.txt']);
+
+      const mockSandbox: SandboxAdapter = {
+        kind: 'mock-verifier',
+        async preflight() {
+          return {
+            ok: true,
+            adapter: 'mock-verifier',
+            proof: createSandboxPreflightProof({
+              adapter: 'mock-verifier',
+              capabilities: { userns: true, pidns: true, netns: true },
+            }),
+          };
+        },
+        async runWorker() {
+          throw new Error('not expected');
+        },
+        async runVerifier(_profile, request) {
+          const res = spawnSync(request.command, [...request.args], {
+            cwd: request.cwd,
+            encoding: 'utf8',
+            timeout: request.timeoutMs,
+          });
+          return {
+            exitCode: res.status ?? 1,
+            signal: res.signal ?? null,
+            stdout: res.stdout ?? '',
+            stderr: res.stderr ?? '',
+            killReason: 'none',
+          };
+        },
+      };
+
+      const verified = await verifyTargetBoundPatch({
+        targetRepository: attrRepo,
+        baseSha: attrSha,
+        allowedPaths: ['allowed/**'],
+        requiredChecks: [
+          {
+            id: 'verify-allowed-and-raw-oos',
+            command: `${JSON.stringify(process.execPath)} -e "const fs=require('fs'); if(fs.readFileSync('allowed/ok.txt','utf8')!=='ok-v2\\n') process.exit(2); if(fs.readFileSync('crlf.txt','utf8')!=='raw-crlf-1\\r\\nraw-crlf-2\\r\\n') process.exit(3);"`,
+            cwd: '.',
+          },
+        ],
+        roMounts: [],
+        candidatePatch: extracted.patch,
+        sandbox: mockSandbox,
+        timeoutMs: 10_000,
+      });
+      expect(verified.accepted).toBe(true);
+      expect(verified.outcomes[0]?.status).toBe('passed');
+      expect(verified.outcomes[0]?.preCheckTree).toBe(verified.candidateTree);
+      expect(verified.outcomes[0]?.postCheckTree).toBe(verified.candidateTree);
+    } finally {
+      await checkout.cleanup();
+    }
   });
 });
