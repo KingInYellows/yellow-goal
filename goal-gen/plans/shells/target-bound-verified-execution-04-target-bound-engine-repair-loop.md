@@ -11,7 +11,7 @@ linear: GOAL-70
 Wires together the dedicated real-run executor (`GOAL-15`), `BwrapSandboxAdapter` (validated by the Shell 02 probe `GOAL-68`), and target-bound manifest/checkout/verifier/branch-publisher (`GOAL-69`) into `backend/src/real-run/target-bound-engine.ts` with a bounded `maxAttempts` (`1..3`) repair loop and full fake-worker test coverage.
 
 ## Produces
-- `backend/src/real-run/target-bound-engine.ts` (pre-consumption refusals, consumption + destination reservations, `SourceCanary`, `maxAttempts` repair loop, cumulative `totalUsd` + `runWallClockMs`, loop detection, per-attempt `run.spend`/ledger, pre-check of `refs/heads/goal-gen/candidate/<runId>` non-existence (`CANDIDATE_REF_EXISTS`) before durable `COMPLETE` bundle persistence via held parent descriptors with `candidateBranch` recorded strictly as intended target ref name, non-force candidate branch publish on `verified` only failing closed as `worker-failed` / `candidate-publish-failed` without emitting `verified` or `candidateCommit`/`candidateBranch` if ref creation fails, cleanup on all paths)
+- `backend/src/real-run/target-bound-engine.ts` (pre-consumption refusals, consumption + destination reservations, `SourceCanary`, `maxAttempts` repair loop, cumulative `totalUsd` + `runWallClockMs`, loop detection, per-attempt `run.spend`/ledger, two-phase finalization on `verified` only: pre-check `refs/heads/goal-gen/candidate/<runId>` non-existence (`CANDIDATE_REF_EXISTS`), write bundle artifacts via held parent descriptors without `COMPLETE` yet, non-force candidate branch publish with old-oid `0{40}`, then write `COMPLETE` — rolling back the ref if `COMPLETE` fails and failing closed without emitting `verified` or `candidateCommit`/`candidateBranch`, cleanup on all paths)
 - Zero-spend fake-worker test suite (`tests/real-run/target-bound-engine.test.ts`) covering single-attempt pass, reject→repair→pass, identical-failure loop stop, cumulative USD cap, cancel/wall-clock cleanup, and zero branch creation on failure
 
 ## Consumes
@@ -31,7 +31,7 @@ Wires together the dedicated real-run executor (`GOAL-15`), `BwrapSandboxAdapter
 ## Implementation Steps (High-Level)
 1. **Engine orchestration** — Implement pre-consumption checks, consumption/reservation, and `SourceCanary` lifecycle.
 2. **Bounded repair loop** — Implement `attempt = 1..maxAttempts`, cumulative `totalUsd` (`min(perActionUsd, remainingTotalUsd)`), out-of-scope residue stripping between attempts, structured failure prompt injection, and loop detection.
-3. **Publish & fake-worker tests** — Pre-check candidate ref non-existence (`CANDIDATE_REF_EXISTS`), wire durable `COMPLETE` bundle persistence before non-force branch publish on `verified` only (failing closed as `worker-failed` / `candidate-publish-failed` without `verified` or `candidateCommit`/`candidateBranch` on ref creation failure), cleanup on all paths, and build the zero-spend fake-worker test suite.
+3. **Publish & fake-worker tests** — Pre-check candidate ref non-existence (`CANDIDATE_REF_EXISTS`), wire two-phase bundle artifact write → non-force branch publish on `verified` only → `COMPLETE` marker write (with compare-and-delete ref rollback if `COMPLETE` fails, failing closed as `worker-failed` / `candidate-publish-failed` or `evidence-destination-refused` without `verified` or `candidateCommit`/`candidateBranch`), cleanup on all paths, and build the zero-spend fake-worker test suite.
 
 ## Open Questions
 - None (probe decisions already landed from Shell 02 `GOAL-68`).
