@@ -1,6 +1,6 @@
 /**
  * Deterministic (non-LLM) resolution of the pack's orchestration profiles — the default
- * `claude-fable-opus-sonnet@1` and the opt-in `claude-fable-opus-sonnet@2` —
+ * `claude-fable-opus-sonnet@2` (ADR-0022) and the opt-in `claude-fable-opus-sonnet@1` —
  * `.claude/specs/packet-compiler.md` "Orchestration profile".
  * Orchestration is a fixed policy decision the pack ships, not something the analysis model
  * judges per-repository, so it lives here rather than in an `AnalysisProvider`. Both
@@ -11,7 +11,7 @@
  */
 import type { OrchestrationProfile, OrchestrationSpec } from '../contracts';
 
-export const DEFAULT_ORCHESTRATION_PROFILE_ID = 'claude-fable-opus-sonnet@1';
+export const DEFAULT_ORCHESTRATION_PROFILE_ID = 'claude-fable-opus-sonnet@2';
 
 type RoleModelIds = Record<keyof OrchestrationProfile['roleBindings'], string>;
 
@@ -73,7 +73,7 @@ export function resolveOrchestrationProfile(profileId: string, clock: () => Date
   };
 }
 
-/** The default profile (`claude-fable-opus-sonnet@1`). */
+/** The default profile (`claude-fable-opus-sonnet@2`, ADR-0022). */
 export function resolveDefaultOrchestrationProfile(clock: () => Date): OrchestrationProfile {
   return resolveOrchestrationProfile(DEFAULT_ORCHESTRATION_PROFILE_ID, clock);
 }

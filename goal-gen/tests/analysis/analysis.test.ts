@@ -49,27 +49,27 @@ describe('RecordedAnalysisProvider', () => {
 });
 
 describe('orchestration-defaults', () => {
-  it('resolves the exact documented default profile: lead fable-5; investigation opus/opus/sonnet; implementation sonnet x3; verification opus/opus/sonnet', () => {
+  it('resolves the exact documented default profile (@2, ADR-0022): lead fable-5-1; investigation opus/opus/haiku; implementation sonnet x3; verification opus/opus/haiku', () => {
     const profile = resolveDefaultOrchestrationProfile(FIXED_CLOCK);
     expect(profile.id).toBe(DEFAULT_ORCHESTRATION_PROFILE_ID);
-    expect(profile.roleBindings.lead.modelId).toBe('claude-fable-5');
+    expect(profile.roleBindings.lead.modelId).toBe('claude-fable-5-1');
 
     const spec = resolveDefaultOrchestrationSpec(profile);
-    expect(spec.profileId).toBe('claude-fable-opus-sonnet@1');
-    expect(spec.lead.modelId).toBe('claude-fable-5');
+    expect(spec.profileId).toBe('claude-fable-opus-sonnet@2');
+    expect(spec.lead.modelId).toBe('claude-fable-5-1');
     expect(spec.teamMode).toBe('agent-team-preferred');
     expect(spec.fallbackMode).toBe('subagents');
 
     const investigation = spec.waves.find((w) => w.name === 'investigation')!;
-    expect(investigation.teammates.map((t) => t.modelId)).toEqual(['claude-opus-5', 'claude-opus-5', 'claude-sonnet-5']);
+    expect(investigation.teammates.map((t) => t.modelId)).toEqual(['claude-opus-5-5', 'claude-opus-5-5', 'claude-haiku-5-5']);
     expect(investigation.readOnly).toBe(true);
 
     const implementation = spec.waves.find((w) => w.name === 'implementation')!;
-    expect(implementation.teammates.map((t) => t.modelId)).toEqual(['claude-sonnet-5', 'claude-sonnet-5', 'claude-sonnet-5']);
+    expect(implementation.teammates.map((t) => t.modelId)).toEqual(['claude-sonnet-5-5', 'claude-sonnet-5-5', 'claude-sonnet-5-5']);
     expect(implementation.requiresPlanApproval).toBe(true);
 
     const verification = spec.waves.find((w) => w.name === 'verification')!;
-    expect(verification.teammates.map((t) => t.modelId)).toEqual(['claude-opus-5', 'claude-opus-5', 'claude-sonnet-5']);
+    expect(verification.teammates.map((t) => t.modelId)).toEqual(['claude-opus-5-5', 'claude-opus-5-5', 'claude-haiku-5-5']);
     expect(verification.freshContext).toBe(true);
   });
 
@@ -79,7 +79,7 @@ describe('orchestration-defaults', () => {
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
   });
 
-  it('resolves the opt-in @2 profile on 5.5-generation IDs with Haiku evidence mapping', () => {
+  it('resolves @2 on 5.5-generation IDs with Haiku evidence mapping', () => {
     const profile = resolveOrchestrationProfile('claude-fable-opus-sonnet@2', FIXED_CLOCK);
     expect(profile.id).toBe('claude-fable-opus-sonnet@2');
     expect(profile.roleBindings.lead.modelId).toBe('claude-fable-5-1');
@@ -94,10 +94,18 @@ describe('orchestration-defaults', () => {
     expect(implementation.teammates.map((t) => t.modelId)).toEqual(['claude-sonnet-5-5', 'claude-sonnet-5-5', 'claude-sonnet-5-5']);
   });
 
-  it('keeps @1 frozen: the default profile still resolves the 5.0-generation IDs', () => {
-    expect(resolveOrchestrationProfile('claude-fable-opus-sonnet@1', FIXED_CLOCK)).toEqual(
-      resolveDefaultOrchestrationProfile(FIXED_CLOCK),
-    );
+  it('keeps the opt-in @1 frozen on the 5.0-generation IDs', () => {
+    const profile = resolveOrchestrationProfile('claude-fable-opus-sonnet@1', FIXED_CLOCK);
+    expect(profile.id).toBe('claude-fable-opus-sonnet@1');
+    expect(profile.roleBindings.lead.modelId).toBe('claude-fable-5');
+    expect(profile.roleBindings.security.modelId).toBe('claude-opus-5');
+    expect(profile.roleBindings.implementation.modelId).toBe('claude-sonnet-5');
+    expect(profile.roleBindings['evidence-mapping'].modelId).toBe('claude-sonnet-5');
+
+    const spec = resolveDefaultOrchestrationSpec(profile);
+    expect(spec.profileId).toBe('claude-fable-opus-sonnet@1');
+    const investigation = spec.waves.find((w) => w.name === 'investigation')!;
+    expect(investigation.teammates.map((t) => t.modelId)).toEqual(['claude-opus-5', 'claude-opus-5', 'claude-sonnet-5']);
   });
 
   it('throws on an unknown profile id instead of defaulting', () => {
@@ -140,7 +148,7 @@ describe('createAnalyzeRepository', () => {
     // Evidence sibling (evidence/evidence.jsonl next to repository-profile.json) was picked up.
     expect(bundle.evidence).toHaveLength(1);
     expect(bundle.evidence[0]!.id).toBe('ev-001');
-    expect(bundle.orchestration.profileId).toBe('claude-fable-opus-sonnet@1');
+    expect(bundle.orchestration.profileId).toBe('claude-fable-opus-sonnet@2');
   });
 
   it('readAnalysisBundle (and therefore compilePacket) fails with a structured error naming the exact missing sibling file — no silent fallback', async () => {

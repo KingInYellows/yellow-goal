@@ -220,11 +220,11 @@ placeholder is a render failure, not a silently-blank substitution.
 | `{{ milestone.goal }}` | MilestoneSpec | 05, MASTER_IMPLEMENTATION_PROMPT, PERSISTENT_GOAL |
 | `{{ milestone.whyNow }}` | MilestoneSpec | 05 |
 | `{{ milestone.terminalCondition }}` | MilestoneSpec | 05 |
-| `{{ orchestration.profileId }}` | `OrchestrationSpec.profileId` (e.g. `claude-fable-opus-sonnet@1`) | 06, MASTER_IMPLEMENTATION_PROMPT |
+| `{{ orchestration.profileId }}` | `OrchestrationSpec.profileId` (e.g. `claude-fable-opus-sonnet@2`) | 06, MASTER_IMPLEMENTATION_PROMPT |
 | `{{ orchestration.provider }}` | `OrchestrationSpec.provider` (e.g. `anthropic`) | 06, MASTER_IMPLEMENTATION_PROMPT |
 | `{{ orchestration.lead.role }}` | `OrchestrationSpec.lead.role` | 06, MASTER_IMPLEMENTATION_PROMPT |
 | `{{ orchestration.lead.modelRole }}` | `OrchestrationSpec.lead.modelRole` — a semantic role key (one of `OrchestrationProfile.roleBindings`'s keys: `lead`, `architecture`, `security`, `complex-debugging`, `implementation`, `unit-tests`, `documentation`, `evidence-mapping`, `release-review`) | 06, MASTER_IMPLEMENTATION_PROMPT |
-| `{{ orchestration.lead.modelId }}` | `OrchestrationSpec.lead.modelId` — the exact resolved model ID (e.g. `claude-fable-5`), carried directly on the spec | 06, MASTER_IMPLEMENTATION_PROMPT |
+| `{{ orchestration.lead.modelId }}` | `OrchestrationSpec.lead.modelId` — the exact resolved model ID (e.g. `claude-fable-5-1`), carried directly on the spec | 06, MASTER_IMPLEMENTATION_PROMPT |
 | `{{ orchestration.maxConcurrentWorkers }}` | OrchestrationSpec | 06 |
 | `{{ orchestration.exclusiveFileOwnership }}` | OrchestrationSpec (optional field) | 06 |
 | `{{ orchestration.requirePlanApproval }}` | OrchestrationSpec (optional field) | 06 |
@@ -233,12 +233,13 @@ placeholder is a render failure, not a silently-blank substitution.
 | `{{ orchestration.fallbackMode }}` | `OrchestrationSpec.fallbackMode` (currently the single enum value `subagents`) | 06, MASTER_IMPLEMENTATION_PROMPT |
 
 The default orchestration profile this pack expects the compiler to resolve
-(`claude-fable-opus-sonnet@1`, absent a request-level override) is: lead
-`claude-fable-5`; investigation wave `claude-opus-5` (architecture/contracts),
-`claude-opus-5` (security/operations), `claude-sonnet-5` (repository/tests/evidence); 3x
-`claude-sonnet-5` implementation wave (code / tests+fixtures / docs+migration); verification
-wave `claude-opus-5` (security/release), `claude-opus-5` (architecture/CI), `claude-sonnet-5`
-(evidence/clean-run) — matching `.claude/specs/packet-compiler.md`'s "Orchestration profile"
+(`claude-fable-opus-sonnet@2`, absent a request-level override; ADR-0022) is: lead
+`claude-fable-5-1`; investigation wave `claude-opus-5-5` (architecture/contracts),
+`claude-opus-5-5` (security/operations), `claude-haiku-5-5` (repository/tests/evidence); 3x
+`claude-sonnet-5-5` implementation wave (code / tests+fixtures / docs+migration); verification
+wave `claude-opus-5-5` (security/release), `claude-opus-5-5` (architecture/CI),
+`claude-haiku-5-5` (evidence/clean-run). The opt-in `claude-fable-opus-sonnet@1` binds the same
+roles to `claude-fable-5`, `claude-opus-5` and `claude-sonnet-5` — matching `.claude/specs/packet-compiler.md`'s "Orchestration profile"
 section and `OrchestrationProfile.roleBindings`.
 
 ### Fragment placeholders
