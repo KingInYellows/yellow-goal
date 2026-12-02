@@ -697,6 +697,7 @@ export function validateTargetBoundRoMounts(targetRepository: string, roMounts: 
 const TOOL_WITH_SPECIFIER = /^(?<tool>[A-Za-z][A-Za-z0-9_]*)\((?<specifier>.*)\)$/;
 const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit']);
 const DOT_GIT_SEGMENT = '.git';
+const DOT_GIT_UPPER = '.GIT';
 
 function parseCharClassMatcher(
   seg: string,
@@ -731,6 +732,9 @@ function parseCharClassMatcher(
       startChar = seg[j + 1]!;
       j += 2;
     } else {
+      if (c === '[' && j + 1 < seg.length && (seg[j + 1] === ':' || seg[j + 1] === '=' || seg[j + 1] === '.')) {
+        return null;
+      }
       startChar = c;
       j += 1;
     }
@@ -745,6 +749,13 @@ function parseCharClassMatcher(
         endChar = seg[j + 1]!;
         j += 2;
       } else {
+        if (
+          seg[j] === '[' &&
+          j + 1 < seg.length &&
+          (seg[j + 1] === ':' || seg[j + 1] === '=' || seg[j + 1] === '.')
+        ) {
+          return null;
+        }
         endChar = seg[j]!;
         j += 1;
       }
@@ -871,7 +882,7 @@ function expandBraceAlternatives(input: string, maxExpansions = MAX_BRACE_EXPANS
 }
 
 function segmentCanMatchDotGit(seg: string): boolean {
-  if (seg === DOT_GIT_SEGMENT) return true;
+  if (seg.toLowerCase() === DOT_GIT_SEGMENT) return true;
   if (seg === '*' || seg === '**') return false;
   if (!/[*?[\]{}\\]/.test(seg)) return false;
   if (seg.includes('{') || seg.includes('}')) {
@@ -906,7 +917,10 @@ function segmentCanMatchDotGit(seg: string): boolean {
       }
       i = parsed.nextIndex;
       for (let k = 1; k <= 4; k += 1) {
-        if (dp[k - 1] && parsed.matches(DOT_GIT_SEGMENT[k - 1]!)) {
+        if (
+          dp[k - 1] &&
+          (parsed.matches(DOT_GIT_SEGMENT[k - 1]!) || (k > 1 && parsed.matches(DOT_GIT_UPPER[k - 1]!)))
+        ) {
           next[k] = true;
         }
       }
@@ -922,8 +936,9 @@ function segmentCanMatchDotGit(seg: string): boolean {
         lit = ch;
         i += 1;
       }
+      const lowerLit = lit.toLowerCase();
       for (let k = 1; k <= 4; k += 1) {
-        if (dp[k - 1] && DOT_GIT_SEGMENT[k - 1] === lit) {
+        if (dp[k - 1] && DOT_GIT_SEGMENT[k - 1] === lowerLit) {
           next[k] = true;
         }
       }
@@ -956,10 +971,11 @@ function expandedWriteSpecifierTargetsDotGit(specifier: string): boolean {
   if (segments.some((seg) => segmentCanMatchDotGit(seg))) {
     return true;
   }
+  const lowerNormalized = normalized.toLowerCase();
   return (
-    matchesSingleAllowedPattern('.git', normalized) ||
-    matchesSingleAllowedPattern('.git/config', normalized) ||
-    matchesSingleAllowedPattern('.git/hooks/pre-commit', normalized)
+    matchesSingleAllowedPattern('.git', lowerNormalized) ||
+    matchesSingleAllowedPattern('.git/config', lowerNormalized) ||
+    matchesSingleAllowedPattern('.git/hooks/pre-commit', lowerNormalized)
   );
 }
 
@@ -972,7 +988,7 @@ function checkSpecifierWithBraces(candidate: string): boolean {
 }
 
 function writeToolSpecifierTargetsDotGit(specifier: string): boolean {
-  const trimmed = specifier.trim().toLowerCase();
+  const trimmed = specifier.trim();
   if (/\\[{}]/.test(trimmed) || trimmed.endsWith('\\')) {
     return true;
   }

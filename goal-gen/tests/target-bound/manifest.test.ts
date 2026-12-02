@@ -370,6 +370,83 @@ describe('target-bound manifest (TBX-R8, R9, R13)', () => {
     ).not.toThrow();
   });
 
+  it('rejects negated/mixed-case classes, uppercase .git rules, POSIX bracket classes, and backslash+class .git rules without false positives', () => {
+    const proof = createSandboxPreflightProof({
+      adapter: 'bwrap',
+      capabilities: { userns: true, pidns: true, netns: true },
+    });
+
+    for (const badRule of [
+      // Negated and mixed-case character classes
+      'Write(.g[^A-Z]t)',
+      'Write(.g[!A-Z]t)',
+      'Write(.g[^I]t)',
+      'Write(.g[!I]t)',
+      'Write(.[^G]it)',
+      'Write(.gi[!T])',
+      'Write(.g[^A-Z]t/config)',
+      'Write(.g[^a-z]t)',
+      'Write(.g[!i]t)',
+      'Write(.g[A-Z]t)',
+      'Write(.g[A-z]t)',
+      'Write(.g[^]A-Z]t)',
+      'Write({.g[^A-Z]t,src})',
+      // Uppercase literal/wildcard .git
+      'Write(.GIT)',
+      'Write(.Git/config)',
+      'Write(.G*T)',
+      'Write(.G?T)',
+      'Write(src/**/.GIT*)',
+      'Write(.G\\IT)',
+      'Write(.G[I]T/config)',
+      'Write(.G[i]t/hooks/pre-commit)',
+      // POSIX bracket sub-expressions (fail closed)
+      'Write(.g[[:alpha:]]t)',
+      'Write(.g[[:lower:]]t)',
+      'Write(.g[[:print:]]t)',
+      'Write(.g[[:upper:]]t)',
+      'Write(.g[^[:upper:]]t)',
+      'Write([[:punct:]]git)',
+      'Write(.g[[:alpha:]]t/config)',
+      'Write(.g[[:alpha:)',
+      'Write(.g[[=i=]]t)',
+      'Write(.g[[.i.]]t)',
+      'Write(.g[0-[:alpha:]]t)',
+      // Backslash + character-class rules
+      'Write(.g[\\A-Z]t)',
+      'Write(.g[a\\-z]t)',
+      'Write(.g[a\\-\\z]t)',
+      'Write(.g[^\\\\]t)',
+      'Write(src/[a\\-z]/.git)',
+      'Write({.g\\[!A-Z]t,src})',
+    ]) {
+      expectCode(() => assertTargetBoundToolsAllowed([badRule], proof), 'TOOLS_UNCONFINED');
+    }
+
+    expect(() =>
+      assertTargetBoundToolsAllowed(
+        [
+          'Write([a-z]git)',
+          'Write([A-Z]git)',
+          'Write(src/[0-9].ts)',
+          'Write(.g[!gGiI]t)',
+          'Write(.g[!iI]t)',
+          'Write(.g[^iI]t)',
+          'Write(.g[^a-zA-Z]t)',
+          'Write(.g[^A-z]t)',
+          'Write(.g[[]i]t)',
+          'Write(SRC/**)',
+          'Write(.GITIGNORE)',
+          'Write(.GITHUB/**)',
+        ],
+        proof,
+      ),
+    ).not.toThrow();
+
+    expect(isPathAllowed('SRC/index.ts', ['src/**'])).toBe(false);
+    expect(isPathAllowed('src/index.ts', ['SRC/**'])).toBe(false);
+  });
+
   it('bounds adversarial repeated-wildcard, *?*, **/**/**, and brace-amplified checks under 50ms (no ReDoS)', () => {
     const proof = createSandboxPreflightProof({
       adapter: 'bwrap',
