@@ -66,7 +66,7 @@
 - `--unshare-net` socket connection refused (`connected: false`): _pending_
 - Stripped credentials (`ANTHROPIC_API_KEY` unset, `HOME=/tmp`, `TMPDIR=/tmp`): _pending_
 - `roMounts` `MS_RDONLY` (`EROFS` on write & unlink): _pending_
-- `TMPDIR=/tmp` / `roMounts` observations under `--unshare-net` (zero-dependency `node --test` fixture; `tsc` / `vitest` cache against real `node_modules` deferred to [Shell 04 / `GOAL-70` (`TBX-04`)](../../plans/shells/target-bound-verified-execution-04-target-bound-engine-repair-loop.md) and [Shell 07 / `GOAL-73` (`TBX-07`)](../../plans/shells/target-bound-verified-execution-07-live-acceptance.md)): _TBD_
+- `TMPDIR=/tmp` / `roMounts` observations under `--unshare-net` (zero-dependency `node --test` fixture; `tsc` / `vitest` cache against real `node_modules` deferred to `goal-gen/plans/shells/target-bound-verified-execution-04-target-bound-engine-repair-loop.md` (PR #151 / `GOAL-70` / `TBX-04`) and `goal-gen/plans/shells/target-bound-verified-execution-07-live-acceptance.md` (PR #151 / `GOAL-73` / `TBX-07`)): _TBD_
 
 ## 6. Decisions for Shell 04 (`GOAL-70`)
 
@@ -76,4 +76,4 @@
 - Default `perActionUsd`: _TBD_
 - Default `actionTimeoutMs`: _TBD_
 - Default `runWallClockMs`: _TBD_
-- Any required `extraRoBinds` / cache / `TMPDIR` follow-up for [Shell 04 / `GOAL-70` (`TBX-04`)](../../plans/shells/target-bound-verified-execution-04-target-bound-engine-repair-loop.md) and [Shell 07 / `GOAL-73` (`TBX-07`)](../../plans/shells/target-bound-verified-execution-07-live-acceptance.md) (`tsc` and `vitest` against real `node_modules` under `--unshare-net`): _TBD_
+- Any required `extraRoBinds` / cache / `TMPDIR` follow-up for `goal-gen/plans/shells/target-bound-verified-execution-04-target-bound-engine-repair-loop.md` (PR #151 / `GOAL-70` / `TBX-04`) and `goal-gen/plans/shells/target-bound-verified-execution-07-live-acceptance.md` (PR #151 / `GOAL-73` / `TBX-07`) (`tsc` and `vitest` against real `node_modules` under `--unshare-net`): _TBD_

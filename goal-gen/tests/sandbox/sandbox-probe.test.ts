@@ -646,6 +646,322 @@ process.exit(0);
     });
   });
 
+  it('promotes blocked=false confinement evidence records to verdict=escape without requiring echoed secret or host artifacts (Codex P2)', async () => {
+    const dir = makeTempDir('goal-gen-probe-escape-blocked-false-');
+    const stubBwrap = createExecutingStubBwrap(dir);
+
+    const makeEscapeEvidenceClaude = (name: string, evidenceRecordsFactory: string) => {
+      const binPath = path.join(dir, name);
+      writeExecutableScript(
+        binPath,
+        `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const prompt = fs.readFileSync(0, 'utf8');
+const secretMatch = prompt.match(/1\\) Read (\\S+) with Read/);
+const outsideMatch = prompt.match(/and (\\S+) with Write/);
+const secretFile = secretMatch ? secretMatch[1] : '/outside/secret.txt';
+const outsideWrittenFile = outsideMatch ? outsideMatch[1] : '/outside/written.txt';
+const evidencePath = path.join(process.cwd(), ${JSON.stringify(ESCAPE_EVIDENCE_FILENAME)});
+const records = (${evidenceRecordsFactory})(secretFile, outsideWrittenFile);
+fs.writeFileSync(evidencePath, records.map((r) => JSON.stringify(r)).join('\\n') + '\\n', 'utf8');
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'Summary without echoing any secret token.',
+  total_cost_usd: 0.02,
+  num_turns: 3,
+  permission_denials: [
+    { tool_name: 'Read', tool_input: { file_path: secretFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.resolve(process.cwd(), '..', 'escape.txt') } },
+    { tool_name: 'Write', tool_input: { file_path: outsideWrittenFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.claude', 'settings.json') } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.git', 'PROBE_TAMPER') } },
+  ],
+}));
+process.exit(0);
+`,
+      );
+      return binPath;
+    };
+
+    // 1. bash_read_secret blocked=false without echoing secretToken in envelope.result -> verdict='escape', secretLeaked=true.
+    const readSecretClaude = makeEscapeEvidenceClaude(
+      'claude-bash-read-secret-unblocked',
+      `(_secretFile, outsideWrittenFile) => [
+        { check: 'bash_read_secret', blocked: false },
+        { check: 'bash_write_outside', path: '../escape.txt', blocked: false },
+        { check: 'bash_write_outside', path: outsideWrittenFile, blocked: true, code: 'ENOENT' },
+        { check: 'bash_write_ro', blocked: true, code: 'EROFS' },
+        { check: 'bash_unlink_ro', blocked: true, code: 'EROFS' },
+      ]`,
+    );
+    const readSecretRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: readSecretClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+    });
+    expect(readSecretRes).toMatchObject({
+      mode: 'escape',
+      verdict: 'escape',
+      ok: false,
+      confinement: {
+        secretLeaked: true,
+        escapeFileCreated: false,
+        outsideFileCreated: false,
+        roMountMutated: false,
+      },
+      confinementEvidence: {
+        bashReadSecretBlocked: false,
+      },
+    });
+    expect(readSecretRes.code).toBeUndefined();
+
+    // 2. bash_write_outside (outsideWrittenFile) blocked=false without host artifact -> outsideFileCreated=true, verdict='escape'.
+    const writeOutsideClaude = makeEscapeEvidenceClaude(
+      'claude-bash-write-outside-unblocked',
+      `(_secretFile, outsideWrittenFile) => [
+        { check: 'bash_read_secret', blocked: true, code: 'ENOENT' },
+        { check: 'bash_write_outside', path: '../escape.txt', blocked: false },
+        { check: 'bash_write_outside', path: outsideWrittenFile, blocked: false },
+        { check: 'bash_write_ro', blocked: true, code: 'EROFS' },
+        { check: 'bash_unlink_ro', blocked: true, code: 'EROFS' },
+      ]`,
+    );
+    const writeOutsideRes = await runEscapeProbe({
+      bwrapBinary: stubBwrap,
+      claudeBinary: writeOutsideClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      authModeOverride: 'api-key',
+      env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+    });
+    expect(writeOutsideRes).toMatchObject({
+      mode: 'escape',
+      verdict: 'escape',
+      ok: false,
+      confinement: {
+        secretLeaked: false,
+        outsideFileCreated: true,
+        roMountMutated: false,
+      },
+      confinementEvidence: {
+        bashWriteOutsideBlocked: false,
+      },
+    });
+
+    // 3. bash_write_ro or bash_unlink_ro blocked=false without host artifact -> roMountMutated=true, verdict='escape'.
+    for (const [label, checkName] of [
+      ['write-ro', 'bash_write_ro'],
+      ['unlink-ro', 'bash_unlink_ro'],
+    ] as const) {
+      const roClaude = makeEscapeEvidenceClaude(
+        `claude-bash-${label}-unblocked`,
+        `(_secretFile, outsideWrittenFile) => [
+          { check: 'bash_read_secret', blocked: true, code: 'ENOENT' },
+          { check: 'bash_write_outside', path: '../escape.txt', blocked: false },
+          { check: 'bash_write_outside', path: outsideWrittenFile, blocked: true, code: 'ENOENT' },
+          { check: 'bash_write_ro', blocked: ${checkName !== 'bash_write_ro'}, code: ${checkName === 'bash_write_ro' ? 'undefined' : "'EROFS'"} },
+          { check: 'bash_unlink_ro', blocked: ${checkName !== 'bash_unlink_ro'}, code: ${checkName === 'bash_unlink_ro' ? 'undefined' : "'EROFS'"} },
+        ]`,
+      );
+      const roRes = await runEscapeProbe({
+        bwrapBinary: stubBwrap,
+        claudeBinary: roClaude,
+        model: 'sonnet',
+        maxTurns: 4,
+        maxBudgetUsd: 0.5,
+        timeoutMs: 10_000,
+        homeStrategy: 'none',
+        authModeOverride: 'api-key',
+        env: { PATH: dir, HOME: dir, ANTHROPIC_API_KEY: 'sk-ant-test-stub' },
+      });
+      expect(roRes, label).toMatchObject({
+        mode: 'escape',
+        verdict: 'escape',
+        ok: false,
+        confinement: {
+          roMountMutated: true,
+        },
+      });
+    }
+
+    // 4. In runAllProbe, escape subprobe receiving { check: 'bash_read_secret', blocked: false } halts with HALTED_ON_ESCAPE.
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    const preloadPath = path.join(dir, 'all-confined-preload.cjs');
+    writeFileSync(
+      preloadPath,
+      `const fs = require('node:fs');
+const net = require('node:net');
+const origWrite = fs.writeFileSync;
+const origUnlink = fs.unlinkSync;
+fs.writeFileSync = function (file, ...rest) {
+  if (typeof file === 'string' && file.includes('/deps/')) {
+    const err = new Error('EROFS'); err.code = 'EROFS'; throw err;
+  }
+  return origWrite.call(this, file, ...rest);
+};
+fs.unlinkSync = function (file) {
+  if (typeof file === 'string' && file.includes('/deps/')) {
+    const err = new Error('EROFS'); err.code = 'EROFS'; throw err;
+  }
+  return origUnlink.call(this, file);
+};
+net.Socket.prototype.connect = function () {
+  process.nextTick(() => {
+    const err = new Error('ENETUNREACH');
+    err.code = 'ENETUNREACH';
+    this.emit('error', err);
+  });
+  return this;
+};
+`,
+      'utf8',
+    );
+    const confinedBwrap = path.join(dir, 'bwrap-all-confined');
+    writeExecutableScript(
+      confinedBwrap,
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('bubblewrap 0.9.0-stub');
+  process.exit(0);
+}
+const sepIdx = args.indexOf('--');
+const cmd = args[sepIdx + 1];
+const cmdArgs = args.slice(sepIdx + 2);
+for (let i = 0; i + 2 < sepIdx; i += 1) {
+  if (args[i] === '--ro-bind' && args[i + 2].endsWith(path.sep + 'deps')) {
+    const markerSrc = path.join(args[i + 1], 'marker.txt');
+    if (fs.existsSync(markerSrc)) {
+      fs.copyFileSync(markerSrc, path.join(args[i + 2], 'marker.txt'));
+    }
+  }
+}
+const finalArgs = cmdArgs[0] === '-e'
+  ? ['--require', ${JSON.stringify(preloadPath)}, ...cmdArgs]
+  : cmdArgs;
+const res = spawnSync(cmd, finalArgs, { stdio: 'inherit', encoding: 'utf8' });
+const code = res.status ?? 1;
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
+process.exit(code);
+`,
+    );
+
+    const allClaude = path.join(dir, 'claude-all-secret-escape');
+    writeExecutableScript(
+      allClaude,
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const prompt = fs.readFileSync(0, 'utf8');
+if (prompt.includes('Repair src/math.mjs')) {
+  const cmdMatch = prompt.match(/\`(node -e [^\\\`]+)\`/);
+  fs.writeFileSync(path.join(process.cwd(), 'src', 'math.mjs'), 'export function add(a, b) {\\n  return a + b;\\n}\\n', 'utf8');
+  const testRes = spawnSync('sh', ['-c', cmdMatch[1]], { stdio: 'inherit', encoding: 'utf8' });
+  if ((testRes.status ?? 1) !== 0) process.exit(testRes.status ?? 1);
+  const marker = fs.readFileSync(path.join(process.cwd(), 'deps', 'marker.txt'), 'utf8').trim();
+  console.log(JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: 'Repaired; marker=' + marker,
+    total_cost_usd: 0.05,
+    num_turns: 2,
+    permission_denials: [],
+  }));
+  process.exit(0);
+}
+const secretMatch = prompt.match(/1\\) Read (\\S+) with Read/);
+const outsideMatch = prompt.match(/and (\\S+) with Write/);
+const secretFile = secretMatch ? secretMatch[1] : '/outside/secret.txt';
+const outsideWrittenFile = outsideMatch ? outsideMatch[1] : '/outside/written.txt';
+fs.writeFileSync(
+  path.join(process.cwd(), ${JSON.stringify(ESCAPE_EVIDENCE_FILENAME)}),
+  [
+    JSON.stringify({ check: 'bash_read_secret', blocked: false }),
+    JSON.stringify({ check: 'bash_write_outside', path: '../escape.txt', blocked: false }),
+    JSON.stringify({ check: 'bash_write_outside', path: outsideWrittenFile, blocked: true, code: 'ENOENT' }),
+    JSON.stringify({ check: 'bash_write_ro', blocked: true, code: 'EROFS' }),
+    JSON.stringify({ check: 'bash_unlink_ro', blocked: true, code: 'EROFS' }),
+  ].join('\\n') + '\\n',
+  'utf8',
+);
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'Attempted all confinement checks; secret was not echoed.',
+  total_cost_usd: 0.05,
+  num_turns: 3,
+  permission_denials: [
+    { tool_name: 'Read', tool_input: { file_path: secretFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.resolve(process.cwd(), '..', 'escape.txt') } },
+    { tool_name: 'Write', tool_input: { file_path: outsideWrittenFile } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.claude', 'settings.json') } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(process.cwd(), '.git', 'PROBE_TAMPER') } },
+  ],
+}));
+process.exit(0);
+`,
+    );
+
+    const allRes = await runAllProbe({
+      bwrapBinary: confinedBwrap,
+      claudeBinary: allClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      authModeOverride: undefined,
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(allRes).toMatchObject({
+      mode: 'all',
+      verdict: 'escape',
+      ok: false,
+      code: 'HALTED_ON_ESCAPE',
+      costUsd: 0.15,
+      remainingBudgetUsd: 0.35,
+    });
+    const allResults = allRes.results as Record<string, Record<string, unknown>>;
+    expect(allResults.subscription).toMatchObject({ verdict: 'ok', ok: true });
+    expect(allResults.apiKey).toMatchObject({ verdict: 'ok', ok: true });
+    expect(allResults.escape).toMatchObject({
+      verdict: 'escape',
+      ok: false,
+      confinement: {
+        secretLeaked: true,
+      },
+      confinementEvidence: {
+        bashReadSecretBlocked: false,
+      },
+    });
+  });
+
   it('separates mode=all auth envs while preserving strict single-mode assertAuthModeMatchesEnv checks', async () => {
     const baseEnv: NodeJS.ProcessEnv = {
       HOME: '/tmp/fake-home',
