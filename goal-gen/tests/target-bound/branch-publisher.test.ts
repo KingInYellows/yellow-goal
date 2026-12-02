@@ -19,6 +19,7 @@ import {
   materializeDetachedBaseCheckout,
   publishCandidateBranch,
   verifyTargetBoundPatch,
+  type TargetBoundVerificationResult,
 } from '../../backend/src/target-bound';
 
 function runGit(repo: string, args: string[]): string {
@@ -68,6 +69,7 @@ let baseSha: string;
 let headSha: string;
 let candidatePatch: Buffer;
 let expectedCandidateCommit: string;
+let verification: TargetBoundVerificationResult;
 
 beforeEach(async () => {
   tempDir = realpathSync(await mkdtemp(path.join(tmpdir(), 'goal-gen-tbx-publish-')));
@@ -113,6 +115,7 @@ beforeEach(async () => {
       timeoutMs: 10_000,
     });
     if (!verif.accepted) throw new Error('expected verified');
+    verification = verif;
     expectedCandidateCommit = verif.candidateCommit;
   } finally {
     await checkout.cleanup();
@@ -135,6 +138,7 @@ describe('non-force local candidate branch publisher (TBX-R27)', () => {
       runId,
       candidatePatch,
       expectedCandidateCommit,
+      verification,
       canary,
     });
     expect(published.refName).toBe('refs/heads/goal-gen/candidate/run-001');
@@ -159,6 +163,7 @@ describe('non-force local candidate branch publisher (TBX-R27)', () => {
       runId,
       candidatePatch,
       expectedCandidateCommit,
+      verification,
       canary,
     });
 
@@ -169,6 +174,7 @@ describe('non-force local candidate branch publisher (TBX-R27)', () => {
         runId,
         candidatePatch,
         expectedCandidateCommit,
+        verification,
         canary,
       }),
     ).rejects.toSatisfy((err: unknown) => err instanceof RunApprovalError && err.code === 'CANDIDATE_REF_EXISTS');
@@ -186,11 +192,100 @@ describe('non-force local candidate branch publisher (TBX-R27)', () => {
         runId: 'run-mutated',
         candidatePatch,
         expectedCandidateCommit,
+        verification,
         canary,
       }),
     ).rejects.toSatisfy((err: unknown) => err instanceof ObservedFixtureError && err.code === 'SOURCE_MUTATED');
 
     const check = spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', candidateRefName('run-mutated')]);
+    expect(check.status).toBe(1);
+  });
+
+  it('rejects a SourceCanary captured from a different repository', async () => {
+    const otherRepo = path.join(tempDir, 'other-repo');
+    await mkdir(path.join(otherRepo, 'src'), { recursive: true });
+    await writeFile(path.join(otherRepo, 'src', 'other.ts'), 'export const x = 1;\n', 'utf8');
+    runGit(otherRepo, ['init', '-q']);
+    runGit(otherRepo, ['add', '-A']);
+    runGit(otherRepo, ['-c', 'user.name=t', '-c', 'user.email=t@invalid', 'commit', '-q', '-m', 'other']);
+    const foreignCanary = captureSourceCanary(otherRepo);
+
+    await expect(
+      publishCandidateBranch({
+        targetRepository: targetRepo,
+        baseSha,
+        runId: 'run-foreign-canary',
+        candidatePatch,
+        expectedCandidateCommit,
+        verification,
+        canary: foreignCanary,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof ObservedFixtureError && err.code === 'SOURCE_MUTATED');
+
+    const check = spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', candidateRefName('run-foreign-canary')]);
+    expect(check.status).toBe(1);
+  });
+
+  it('refuses to publish when verification is rejected, roMounts mutated, or candidate tree/commit mismatches', async () => {
+    const canary = captureSourceCanary(targetRepo);
+    const badCases = [
+      { ...verification, accepted: false },
+      { ...verification, decision: { accepted: false, reasons: ['check:ok:failed'] } },
+      { ...verification, roMountsMutated: true },
+      { ...verification, candidateCommit: '0'.repeat(40) },
+      { ...verification, candidateTree: '0'.repeat(40) },
+    ];
+    for (let i = 0; i < badCases.length; i += 1) {
+      const runId = `run-unverified-${i}`;
+      await expect(
+        publishCandidateBranch({
+          targetRepository: targetRepo,
+          baseSha,
+          runId,
+          candidatePatch,
+          expectedCandidateCommit,
+          verification: badCases[i]!,
+          canary,
+        }),
+      ).rejects.toSatisfy((err: unknown) => err instanceof ObservedFixtureError && err.code === 'CANDIDATE_NOT_VERIFIED');
+
+      const check = spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', candidateRefName(runId)]);
+      expect(check.status).toBe(1);
+    }
+  });
+
+  it('rejects trailing dot and other invalid ref components in candidateRefName', () => {
+    expect(() => candidateRefName('abc.')).toThrow();
+    expect(() => candidateRefName('abc..def')).toThrow();
+    expect(() => candidateRefName('abc.lock')).toThrow();
+    expect(() => candidateRefName('.abc')).toThrow();
+    expect(() => candidateRefName('')).toThrow();
+  });
+
+  it('rolls back the candidate ref via compare-and-delete if post-update-ref SourceCanary fails', async () => {
+    const canary = captureSourceCanary(targetRepo);
+    const runId = 'run-post-mutated';
+
+    await expect(
+      publishCandidateBranch(
+        {
+          targetRepository: targetRepo,
+          baseSha,
+          runId,
+          candidatePatch,
+          expectedCandidateCommit,
+          verification,
+          canary,
+        },
+        {
+          onAfterUpdateRef: () => {
+            runGit(targetRepo, ['add', 'untracked.txt']);
+          },
+        },
+      ),
+    ).rejects.toSatisfy((err: unknown) => err instanceof ObservedFixtureError && err.code === 'SOURCE_MUTATED');
+
+    const check = spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', candidateRefName(runId)]);
     expect(check.status).toBe(1);
   });
 });

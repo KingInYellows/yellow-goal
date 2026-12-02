@@ -3,7 +3,7 @@
  * SourceCanary protection of HEAD/index while preserving dirty working trees, and GIT_* env scrubbing.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -34,8 +34,10 @@ let targetRepo: string;
 let decoyRepo: string;
 let baseSha: string;
 let secondSha: string;
+let savedEnv: NodeJS.ProcessEnv;
 
 beforeEach(async () => {
+  savedEnv = { ...process.env };
   tempDir = realpathSync(await mkdtemp(path.join(tmpdir(), 'goal-gen-tbx-checkout-')));
   targetRepo = path.join(tempDir, 'target');
   decoyRepo = path.join(tempDir, 'decoy');
@@ -66,12 +68,16 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const key of INHERITED_GIT_ENV_VARS) {
-    delete process.env[key];
-  }
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith('GIT_CONFIG_KEY_') || key.startsWith('GIT_CONFIG_VALUE_')) {
+    if (!(key in savedEnv)) {
       delete process.env[key];
+    }
+  }
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
     }
   }
   await rm(tempDir, { recursive: true, force: true });
@@ -91,6 +97,7 @@ describe('target-bound checkout & SourceCanary (TBX-R14, R15)', () => {
       const worktreeLines = runGit(targetRepo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree '));
       expect(worktreeLines).toHaveLength(1);
       expect(runGit(targetRepo, ['rev-parse', 'HEAD'])).toBe(secondSha);
+      expect(readdirSync(handle.root).sort()).toEqual(['base.git', 'repo']);
     } finally {
       await handle.cleanup();
     }
@@ -133,6 +140,13 @@ describe('target-bound checkout & SourceCanary (TBX-R14, R15)', () => {
     process.env.GIT_NAMESPACE = 'evil';
     process.env.GIT_PREFIX = 'sub/';
 
+    const evilTemplateDir = path.join(tempDir, 'evil-template');
+    await mkdir(path.join(evilTemplateDir, 'hooks'), { recursive: true });
+    await mkdir(path.join(evilTemplateDir, 'info'), { recursive: true });
+    await writeFile(path.join(evilTemplateDir, 'hooks', 'post-checkout'), '#!/bin/sh\necho injected\n', 'utf8');
+    await writeFile(path.join(evilTemplateDir, 'info', 'exclude'), '*.injected\n', 'utf8');
+    process.env.GIT_TEMPLATE_DIR = evilTemplateDir;
+
     const scrubbed = buildTargetBoundGitEnv();
     for (const key of INHERITED_GIT_ENV_VARS) {
       expect(key in scrubbed).toBe(false);
@@ -153,6 +167,8 @@ describe('target-bound checkout & SourceCanary (TBX-R14, R15)', () => {
       });
       expect(headCheck.status).toBe(0);
       expect(headCheck.stdout.trim()).toBe(baseSha);
+      expect(existsSync(path.join(handle.checkoutPath, '.git', 'hooks', 'post-checkout'))).toBe(false);
+      expect(existsSync(path.join(handle.checkoutPath, '.git', 'info', 'exclude'))).toBe(false);
     } finally {
       await handle.cleanup();
     }

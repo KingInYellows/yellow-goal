@@ -13,8 +13,10 @@ import { RunApprovalError } from '../../backend/src/cli/errors';
 import { main } from '../../backend/src/cli/index';
 import {
   mintRunApprovalRecord,
+  mintTargetBoundApprovalRecord,
   parseRunApprovalRecord,
   parseTargetBoundApprovalRecord,
+  writeFileExclusive,
 } from '../../backend/src/cli/run-approval';
 import { runRunApprove, type ApprovalTerminal } from '../../backend/src/cli/run-approval-command';
 import { buildRunManifest } from '../../backend/src/cli/run-manifest';
@@ -22,6 +24,7 @@ import { RepositoryGoalRequestSchema } from '../../backend/src/contracts/request
 import { releaseEvidenceReservation } from '../../backend/src/real-run/evidence-destinations';
 import { createSandboxPreflightProof, type SandboxAdapter } from '../../backend/src/sandbox/types';
 import {
+  buildTargetBoundManifest,
   preflightTargetBoundRun,
   type TargetBoundManifestInputs,
 } from '../../backend/src/target-bound';
@@ -226,7 +229,7 @@ describe('target-bound manifest & approval (TBX-R10, R11, R12)', () => {
   });
 
   it('displays full uncapped sanitized prompt (>1500 chars) and manifest on TTY and refuses non-TTY (TBX-R10)', async () => {
-    const longPrompt = `${'A'.repeat(1600)}\n{"spoof":true}\u009b2J\u202eevil\u{e0041}`;
+    const longPrompt = `${'A'.repeat(1600)}\n{"spoof":true}\u009b2J\u202eevil\u{e0041}\u{e0100}`;
     const approvalPath = path.join(tempDir, 'tbx-approval.json');
     const { terminal, text } = fakeTerminal((shown) => shown);
 
@@ -242,7 +245,7 @@ describe('target-bound manifest & approval (TBX-R10, R11, R12)', () => {
     expect(promptLine.length).toBeGreaterThan(1600);
     expect(promptLine).not.toContain('…');
     expect(promptLine).toContain('\\n');
-    expect(shown).not.toMatch(/[\u009b\u202e\u{e0041}]/u);
+    expect(shown).not.toMatch(/[\u009b\u202e\u{e0041}\u{e0100}]/u);
     expect(shown).toContain(`baseSha:          ${baseSha}`);
     expect(shown).toContain('roMounts:');
 
@@ -298,11 +301,24 @@ describe('target-bound manifest & approval (TBX-R10, R11, R12)', () => {
       'APPROVAL_MISSING',
     );
 
-    // Valid approval + wrong authMode + unavailable sandbox + bad baseSha + bad evidence + aborted -> AUTH_MODE_MISMATCH wins
+    // Pre-create bundleDir so EVIDENCE_DESTINATION_REFUSED is genuinely armed during precedence checks
+    await mkdir(path.join(tempDir, 'bundle'), { recursive: true });
+
+    // Mint an approval whose manifest binds an unknown 40-char baseSha to test BASE_SHA_UNKNOWN precedence
+    const unknownBaseSha = 'f'.repeat(40);
+    const badShaApprovalPath = path.join(tempDir, 'bad-sha-approval.json');
+    const badShaRecord = mintTargetBoundApprovalRecord(
+      buildTargetBoundManifest(makeManifestInputs({ baseSha: unknownBaseSha })),
+      { clock: () => FIXED_NOW, newId: () => '00000000-0000-4000-8000-000000000070' },
+    );
+    await writeFileExclusive(badShaApprovalPath, `${JSON.stringify(badShaRecord, null, 2)}\n`);
+
+    // Wrong authMode + unavailable sandbox + unknown baseSha + missing roMount + existing bundleDir + aborted -> AUTH_MODE_MISMATCH wins
+    await rm(path.join(repoDir, 'deps'), { recursive: true, force: true });
     await expectErrorCode(
       preflightTargetBoundRun({
-        manifestInputs: makeManifestInputs(),
-        approvalPath,
+        manifestInputs: makeManifestInputs({ baseSha: unknownBaseSha }),
+        approvalPath: badShaApprovalPath,
         sandbox: unavailableSandbox(),
         env: { ANTHROPIC_API_KEY: 'sk-test-override' },
         signal: AbortSignal.abort(),
@@ -312,11 +328,11 @@ describe('target-bound manifest & approval (TBX-R10, R11, R12)', () => {
       'AUTH_MODE_MISMATCH',
     );
 
-    // Matching authMode + unavailable sandbox + bad evidence + aborted -> SANDBOX_UNAVAILABLE wins
+    // Matching authMode + unavailable sandbox + unknown baseSha + missing roMount + existing bundleDir + aborted -> SANDBOX_UNAVAILABLE wins
     await expectErrorCode(
       preflightTargetBoundRun({
-        manifestInputs: makeManifestInputs(),
-        approvalPath,
+        manifestInputs: makeManifestInputs({ baseSha: unknownBaseSha }),
+        approvalPath: badShaApprovalPath,
         sandbox: unavailableSandbox(),
         env: {},
         signal: AbortSignal.abort(),
@@ -326,9 +342,21 @@ describe('target-bound manifest & approval (TBX-R10, R11, R12)', () => {
       'SANDBOX_UNAVAILABLE',
     );
 
-    // Remove roMount on disk (same manifestHash!) + pre-create bundleDir + abort -> RO_MOUNT_INVALID beats EVIDENCE_DESTINATION_REFUSED & RUN_CANCELLED
-    await rm(path.join(repoDir, 'deps'), { recursive: true, force: true });
-    await mkdir(path.join(tempDir, 'bundle'), { recursive: true });
+    // Passing sandbox + unknown baseSha + missing roMount + existing bundleDir + aborted -> BASE_SHA_UNKNOWN beats RO_MOUNT_INVALID, EVIDENCE_DESTINATION_REFUSED & RUN_CANCELLED
+    await expectErrorCode(
+      preflightTargetBoundRun({
+        manifestInputs: makeManifestInputs({ baseSha: unknownBaseSha }),
+        approvalPath: badShaApprovalPath,
+        sandbox: passingSandbox(),
+        env: {},
+        signal: AbortSignal.abort(),
+        clock: DURING,
+        stateDir,
+      }),
+      'BASE_SHA_UNKNOWN',
+    );
+
+    // Valid baseSha + missing roMount on disk + existing bundleDir + abort -> RO_MOUNT_INVALID beats EVIDENCE_DESTINATION_REFUSED & RUN_CANCELLED
     await expectErrorCode(
       preflightTargetBoundRun({
         manifestInputs: makeManifestInputs(),

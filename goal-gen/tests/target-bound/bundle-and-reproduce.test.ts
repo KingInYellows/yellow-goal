@@ -4,13 +4,14 @@
  * fresh-process `acceptance reproduce` CLI dispatch.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ObservedFixtureError } from '../../backend/src/cli/errors';
+import { ENGINE_SOURCES, implementationRevision, sha256File, sha256Hex } from '../../backend/src/cli/implementation-revision';
 import { mintTargetBoundApprovalRecord, writeFileExclusive } from '../../backend/src/cli/run-approval';
 import { consumeRunApproval, verifyTargetBoundApproval } from '../../backend/src/cli/run-approval-verifier';
 import { RepositoryGoalRequestSchema } from '../../backend/src/contracts/request';
@@ -24,6 +25,7 @@ import {
 } from '../../backend/src/sandbox/types';
 import {
   TARGET_BOUND_COMPLETE_MARKER,
+  TARGET_BOUND_ENGINE_SOURCES,
   TARGET_BOUND_MANIFEST_NAME,
   TARGET_BOUND_PATCH_NAME,
   TargetBoundBundleSchemaVersion,
@@ -34,6 +36,8 @@ import {
   materializeDetachedBaseCheckout,
   persistTargetBoundBundleExclusive,
   reproduceTargetBoundBundle,
+  targetBoundImplementationRevision,
+  targetBoundSourceDigest,
   verifyTargetBoundPatch,
 } from '../../backend/src/target-bound';
 import { requestExecutionSample as rawRequestSample } from '../contracts/support/samples';
@@ -282,7 +286,7 @@ describe('target-bound bundle & reproduction (TBX-R20, R21)', () => {
     expect(tamperedChecks.status).toBe(1);
     expect(JSON.parse(tamperedChecks.stderr)).toMatchObject({ error: { code: 'BUNDLE_INVALID' } });
 
-    // Restore manifest.json, tamper candidate.patch to touch .git/config (and update manifest metadata to match)
+    // Restore manifest.json, tamper candidate.patch to touch .git/config (checksum tamper fails first, then updated metadata tests path filter)
     await writeFile(manifestFile, originalManifestText, 'utf8');
     const evilPatch = Buffer.from(
       [
@@ -296,15 +300,157 @@ describe('target-bound bundle & reproduction (TBX-R20, R21)', () => {
       'utf8',
     );
     await writeFile(path.join(bundleDir, TARGET_BOUND_PATCH_NAME), evilPatch);
+    const checksumTamper = spawnCliReproduce([bundleDir, '--approval', approvalPath, '--json']);
+    expect(checksumTamper.status).toBe(1);
+    const checksumErr = JSON.parse(checksumTamper.stderr) as { error: { code: string; message: string } };
+    expect(checksumErr.error.code).toBe('BUNDLE_INVALID');
+    expect(checksumErr.error.message).toContain('does not match bundle metadata');
+
+    // Update manifest candidatePatch sha256 + byteLength to match evilPatch so path filtering is exercised
+    const evilManifest = JSON.parse(originalManifestText) as {
+      candidatePatch: { path: string; sha256: string; byteLength: number };
+    };
+    evilManifest.candidatePatch.sha256 = sha256Hex(evilPatch);
+    evilManifest.candidatePatch.byteLength = evilPatch.length;
+    await writeFile(manifestFile, JSON.stringify(evilManifest, null, 2), 'utf8');
+
     const evilRepro = spawnCliReproduce([bundleDir, '--approval', approvalPath, '--json']);
     expect(evilRepro.status).toBe(1);
-    expect(JSON.parse(evilRepro.stderr)).toMatchObject({ error: { code: 'BUNDLE_INVALID' } });
+    const evilErr = JSON.parse(evilRepro.stderr) as { error: { code: string; message: string } };
+    expect(evilErr.error.code).toBe('BUNDLE_INVALID');
+    expect(evilErr.error.message).toContain('.git/config');
+    expect(evilErr.error.message).toContain('unauthorized');
+
+    // Tamper candidate.patch with an allowed-path patch that fails to apply (candidateTree='') against a materialized bundle -> BUNDLE_INVALID
+    const nonApplyingPatch = Buffer.from(
+      [
+        'diff --git a/src/app.ts b/src/app.ts',
+        'index 1111111..2222222 100644',
+        '--- a/src/app.ts',
+        '+++ b/src/app.ts',
+        '@@ -1 +1 @@',
+        '-export const doesNotExist = 999;',
+        '+export const v = 3;',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(path.join(bundleDir, TARGET_BOUND_PATCH_NAME), nonApplyingPatch);
+    const nonApplyingManifest = JSON.parse(originalManifestText) as {
+      candidatePatch: { path: string; sha256: string; byteLength: number };
+    };
+    nonApplyingManifest.candidatePatch.sha256 = sha256Hex(nonApplyingPatch);
+    nonApplyingManifest.candidatePatch.byteLength = nonApplyingPatch.length;
+    await writeFile(manifestFile, JSON.stringify(nonApplyingManifest, null, 2), 'utf8');
+
+    await expect(
+      reproduceTargetBoundBundle({ bundleDir, approvalPath, sandbox: shMockSandbox() }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ObservedFixtureError &&
+        err.code === 'BUNDLE_INVALID' &&
+        err.message.includes('candidateTree or candidateCommit does not match'),
+    );
 
     // Missing COMPLETE -> BUNDLE_INCOMPLETE
     await rm(path.join(bundleDir, TARGET_BOUND_COMPLETE_MARKER));
     const missingComplete = spawnCliReproduce([bundleDir, '--approval', approvalPath, '--json']);
     expect(missingComplete.status).toBe(1);
     expect(JSON.parse(missingComplete.stderr)).toMatchObject({ error: { code: 'BUNDLE_INCOMPLETE' } });
+  });
+
+  it('reproduces a bundle originally recorded with a non-applying candidate patch (empty candidateTree/Commit)', async () => {
+    const failedBundleDir = path.join(tempDir, 'failed-bundle');
+    const badPatch = Buffer.from(
+      [
+        'diff --git a/src/app.ts b/src/app.ts',
+        'index 1111111..2222222 100644',
+        '--- a/src/app.ts',
+        '+++ b/src/app.ts',
+        '@@ -1 +1 @@',
+        '-export const missing = 999;',
+        '+export const v = 3;',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const verif = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'check', command: 'test -f src/app.ts', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch: badPatch,
+      sandbox: shMockSandbox(),
+      timeoutMs: 10_000,
+    });
+    expect(verif.accepted).toBe(false);
+    expect(verif.candidateTree).toBe('');
+    expect(verif.candidateCommit).toBe('');
+
+    const failedBundle = buildTargetBoundBundle({
+      engineVersion: '0.4.0',
+      approvalId,
+      manifestHash,
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      roMounts: ['deps'],
+      roMountsProvenanceDigest: verif.roMountsProvenanceDigest,
+      requiredChecks: [{ id: 'check', command: 'test -f src/app.ts', cwd: '.' }],
+      patchBytes: badPatch,
+      candidateTree: verif.candidateTree,
+      candidateCommit: verif.candidateCommit,
+      candidateBranch: null,
+      outOfScopeChanges: [],
+      attempts: [
+        {
+          attemptIndex: 1,
+          candidateTree: verif.candidateTree,
+          candidateCommit: verif.candidateCommit,
+          outOfScopeChanges: [],
+          outcomes: verif.outcomes,
+          recorder: verif.recorder,
+          decision: verif.decision,
+        },
+      ],
+      decision: verif.decision,
+    });
+    persistTargetBoundBundleExclusive(failedBundleDir, failedBundle, badPatch);
+
+    const repro = await reproduceTargetBoundBundle({
+      bundleDir: failedBundleDir,
+      approvalPath,
+      sandbox: shMockSandbox(),
+    });
+    expect(repro.verdict).toBe('verification-rejected');
+    expect(repro.candidateTree).toBe('');
+    expect(repro.candidateCommit).toBe('');
+  });
+
+  it('computes targetBoundImplementationRevision over ENGINE_SOURCES + target-bound + sandbox sources without mutating ENGINE_SOURCES', async () => {
+    const { bundle } = await import('../../backend/src/target-bound').then((m) => ({
+      bundle: m.readPersistedTargetBoundBundle(bundleDir).bundle,
+    }));
+    expect(bundle.implementationRevision).toBe(targetBoundImplementationRevision(manifestHash));
+    expect(bundle.implementationRevision).not.toBe(implementationRevision(manifestHash));
+
+    for (const src of ENGINE_SOURCES) {
+      expect(TARGET_BOUND_ENGINE_SOURCES).toContain(src);
+    }
+    for (const dir of ['backend/src/target-bound', 'backend/src/sandbox']) {
+      for (const file of readdirSync(path.join(packageRoot, dir)).filter((f) => f.endsWith('.ts'))) {
+        expect(TARGET_BOUND_ENGINE_SOURCES).toContain(`${dir}/${file}`);
+      }
+    }
+    const pieces = TARGET_BOUND_ENGINE_SOURCES.map(
+      (name) => `${name}:${sha256File(path.join(packageRoot, name))}`,
+    );
+    expect(targetBoundSourceDigest()).toBe(sha256Hex(pieces.join('\n')));
+    const mutated = pieces.map((piece) =>
+      piece.startsWith('backend/src/target-bound/bundle.ts:') ? 'backend/src/target-bound/bundle.ts:00' : piece,
+    );
+    expect(sha256Hex(pieces.join('\n'))).not.toBe(sha256Hex(mutated.join('\n')));
   });
 });
 

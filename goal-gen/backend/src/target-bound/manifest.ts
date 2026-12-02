@@ -197,6 +197,7 @@ export const TargetBoundRequiredCheckSchema = z
     command: z
       .string()
       .min(1)
+      .refine((v) => v.trim().length > 0, 'command must not be blank')
       .refine((v) => !v.includes('\0'), 'command must not contain NUL bytes'),
     cwd: z.string().refine(isValidCheckCwd, 'cwd must be "." or a safe relative directory'),
   })
@@ -603,15 +604,95 @@ export function validateTargetBoundRoMounts(targetRepository: string, roMounts: 
 const TOOL_WITH_SPECIFIER = /^(?<tool>[A-Za-z][A-Za-z0-9_]*)\((?<specifier>.*)\)$/;
 const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit']);
 
+function wildcardSegmentToConservativeRegExp(seg: string): RegExp {
+  let regex = '^';
+  let i = 0;
+  while (i < seg.length) {
+    const ch = seg[i]!;
+    if (ch === '*') {
+      regex += '[^/]*';
+      i += 1;
+    } else if (ch === '?') {
+      regex += '[^/]?';
+      i += 1;
+    } else if (ch === '[') {
+      const close = seg.indexOf(']', i + 1);
+      if (close !== -1) {
+        regex += '[^/]';
+        i = close + 1;
+      } else {
+        regex += '\\[';
+        i += 1;
+      }
+    } else {
+      regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+      i += 1;
+    }
+  }
+  regex += '$';
+  return new RegExp(regex);
+}
+
+function segmentCanMatchDotGit(seg: string): boolean {
+  if (seg === '.git') return true;
+  if (seg === '*' || seg === '**') return false;
+  if (!/[*?[\]{]/.test(seg)) return false;
+  if (seg.includes('{') && seg.includes('}')) {
+    const expanded = seg.replace(/\{([^{}]+)\}/g, (_, inner: string) =>
+      `(?:${inner.split(',').map((part) => wildcardSegmentToConservativeRegExp(part).source.slice(1, -1)).join('|')})`,
+    );
+    try {
+      if (new RegExp(`^${expanded}$`).test('.git')) return true;
+    } catch {
+      // fall through to glob check
+    }
+  }
+  return wildcardSegmentToConservativeRegExp(seg).test('.git');
+}
+
+function writeToolSpecifierTargetsDotGit(specifier: string): boolean {
+  let normalized = specifier.trim().replace(/\\/g, '/').toLowerCase();
+  while (normalized.startsWith('./') || normalized.startsWith('/')) {
+    normalized = normalized.startsWith('./') ? normalized.slice(2) : normalized.slice(1);
+  }
+  normalized = trimTrailingSlashes(normalized);
+  if (normalized === '' || normalized === '.') {
+    return true;
+  }
+  const segments = normalized.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return true;
+  }
+  if (hasDotGitSegment(segments)) {
+    return true;
+  }
+  if (segments[0] === '*' || segments[0] === '**') {
+    return true;
+  }
+  if (segments.some((seg) => segmentCanMatchDotGit(seg))) {
+    return true;
+  }
+  return (
+    matchesSingleAllowedPattern('.git', normalized) ||
+    matchesSingleAllowedPattern('.git/config', normalized) ||
+    matchesSingleAllowedPattern('.git/hooks/pre-commit', normalized)
+  );
+}
+
 /**
  * TBX-R5: Target-bound worker tools (including sandboxed `Bash`) are allowed ONLY behind a valid
  * `SandboxPreflightProof` returned by `SandboxAdapter.preflight()`. Never allowed unconfined.
  */
 export function assertTargetBoundToolsAllowed(allowedTools: readonly string[], preflightProof: unknown): void {
-  if (!isSandboxPreflightProof(preflightProof)) {
+  if (
+    !isSandboxPreflightProof(preflightProof) ||
+    !preflightProof.capabilities.userns ||
+    !preflightProof.capabilities.pidns ||
+    !preflightProof.capabilities.netns
+  ) {
     throw new RunApprovalError(
       'SANDBOX_UNAVAILABLE',
-      'target-bound worker tools (including Bash) require a valid SandboxPreflightProof from SandboxAdapter.preflight()',
+      'target-bound worker tools (including Bash) require a valid SandboxPreflightProof with userns, pidns, and netns capabilities',
     );
   }
   if (allowedTools.length === 0) {
@@ -627,8 +708,7 @@ export function assertTargetBoundToolsAllowed(allowedTools: readonly string[], p
     const tool = groups?.tool ?? rule;
     const specifier = groups?.specifier;
     if (specifier !== undefined && WRITE_TOOLS.has(tool)) {
-      const normalized = specifier.replace(/\\/g, '/').toLowerCase();
-      if (normalized.split('/').includes('.git')) {
+      if (writeToolSpecifierTargetsDotGit(specifier)) {
         throw new RunApprovalError('TOOLS_UNCONFINED', `write tool rule cannot target .git: ${rule}`, { rule });
       }
     }

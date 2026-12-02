@@ -82,7 +82,7 @@ export function computeRoMountsProvenanceDigest(targetRepository: string, roMoun
   }
 
   const lines: string[] = [];
-  const visit = (full: string, rel: string): void => {
+  const visit = (mountRoot: string, full: string, rel: string): void => {
     let st: Stats;
     try {
       st = lstatSync(full);
@@ -94,6 +94,11 @@ export function computeRoMountsProvenanceDigest(targetRepository: string, roMoun
       );
     }
     if (st.isSymbolicLink()) {
+      if (isSymlinkTargetEscaping(mountRoot, full)) {
+        throw new RunApprovalError('RO_MOUNT_INVALID', `roMount contains escaping symlink: ${rel}`, {
+          path: rel,
+        });
+      }
       lines.push(`S:${rel}:${readlinkSync(full)}`);
       return;
     }
@@ -101,7 +106,7 @@ export function computeRoMountsProvenanceDigest(targetRepository: string, roMoun
       lines.push(`D:${rel}:${(st.mode & 0o7777).toString(8)}`);
       const children = readdirSync(full).sort();
       for (const child of children) {
-        visit(path.join(full, child), `${rel}/${child}`);
+        visit(mountRoot, path.join(full, child), `${rel}/${child}`);
       }
       return;
     }
@@ -113,7 +118,9 @@ export function computeRoMountsProvenanceDigest(targetRepository: string, roMoun
   };
 
   for (const mount of normalized) {
-    visit(path.join(canonRepo, mount), mount);
+    const mountFull = path.join(canonRepo, mount);
+    const mountRoot = realpathSync(mountFull);
+    visit(mountRoot, mountFull, mount);
   }
   return sha256Hex(`${lines.join('\n')}\n`);
 }

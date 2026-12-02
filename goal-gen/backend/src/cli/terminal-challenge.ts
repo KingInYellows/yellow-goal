@@ -77,7 +77,7 @@ export function newChallenge(): string {
 
 const DISPLAY_MAX_CHARS = 500;
 const UNSAFE_TERMINAL_CHARS =
-  /[\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}]/gu;
+  /[\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
 
 /**
  * Replaces DEL/C1 (including U+009B CSI), soft hyphen, bidi marks/overrides, zero-width and

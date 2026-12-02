@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { MUTATED_CANDIDATE_REASON } from '../../backend/src/cli/acceptance-evidence';
+import { RunApprovalError } from '../../backend/src/cli/errors';
 import { BwrapSandboxAdapter } from '../../backend/src/sandbox/bwrap-sandbox-adapter';
 import {
   createSandboxPreflightProof,
@@ -20,6 +21,7 @@ import {
   type VerifierSandboxProfile,
 } from '../../backend/src/sandbox/types';
 import {
+  computeRoMountsProvenanceDigest,
   createDeterministicCandidateCommit,
   extractFilteredCandidatePatch,
   materializeDetachedBaseCheckout,
@@ -273,6 +275,32 @@ describe('clean-checkout offline verifier (TBX-R18, R19)', () => {
     expect(res.accepted).toBe(false);
     expect(res.roMountsMutated).toBe(true);
     expect(res.decision.reasons).toContain('roMounts-mutated-during-verification');
+  });
+
+  it('rejects escaping symlinks inside roMounts contents while allowing internal relative symlinks (TBX-R19)', async () => {
+    // Baseline deps/.bin/tool -> ../tool.js is an internal relative symlink and must succeed
+    expect(() => computeRoMountsProvenanceDigest(targetRepo, ['deps'])).not.toThrow();
+
+    // Relative escaping symlink inside deps -> RO_MOUNT_INVALID
+    await symlink('../../outside.txt', path.join(targetRepo, 'deps', 'escape-rel'));
+    expect(() => computeRoMountsProvenanceDigest(targetRepo, ['deps'])).toThrow(RunApprovalError);
+    try {
+      computeRoMountsProvenanceDigest(targetRepo, ['deps']);
+    } catch (err) {
+      expect(err).toBeInstanceOf(RunApprovalError);
+      expect((err as RunApprovalError).code).toBe('RO_MOUNT_INVALID');
+    }
+    await unlink(path.join(targetRepo, 'deps', 'escape-rel'));
+
+    // Absolute escaping symlink inside deps -> RO_MOUNT_INVALID
+    await symlink('/etc/passwd', path.join(targetRepo, 'deps', 'escape-abs'));
+    try {
+      computeRoMountsProvenanceDigest(targetRepo, ['deps']);
+      throw new Error('expected RO_MOUNT_INVALID');
+    } catch (err) {
+      expect(err).toBeInstanceOf(RunApprovalError);
+      expect((err as RunApprovalError).code).toBe('RO_MOUNT_INVALID');
+    }
   });
 
   it('verifies SQL -- comment deletions, TS ++ additions, and UTF-8 paths even under GIT_CONFIG_* poisoning', async () => {
@@ -1203,6 +1231,8 @@ describe.skipIf(!probe.ok)('real bwrap offline verifier fixtures (TBX-R6, R18, R
     const address = server.address();
     const port = typeof address === 'object' && address ? address.port : 0;
 
+    const prevApiKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test-secret-must-not-leak';
     try {
       const adapter = new BwrapSandboxAdapter();
       const passRes = await verifyTargetBoundPatch({
@@ -1212,7 +1242,7 @@ describe.skipIf(!probe.ok)('real bwrap offline verifier fixtures (TBX-R6, R18, R
         requiredChecks: [
           {
             id: 'ro-and-clean',
-            command: `${JSON.stringify(process.execPath)} -e "const fs=require('fs'); if(!fs.existsSync('deps/tool.js')) process.exit(2); try{fs.writeFileSync('deps/x','1'); process.exit(3);}catch(e){if(e.code!=='EROFS') process.exit(4);}"`,
+            command: `${JSON.stringify(process.execPath)} -e "const fs=require('fs'); if(!fs.existsSync('deps/tool.js')) process.exit(2); try{fs.writeFileSync('deps/x','1'); process.exit(3);}catch(e){if(e.code!=='EROFS') process.exit(4);} if(process.env.ANTHROPIC_API_KEY!==undefined) process.exit(5); if(process.env.HOME!=='/tmp') process.exit(6);"`,
             cwd: '.',
           },
         ],
@@ -1242,6 +1272,11 @@ describe.skipIf(!probe.ok)('real bwrap offline verifier fixtures (TBX-R6, R18, R
       expect(netFailRes.accepted).toBe(false);
       expect(netFailRes.outcomes[0]?.status).toBe('failed');
     } finally {
+      if (prevApiKey === undefined) {
+        delete process.env.ANTHROPIC_API_KEY;
+      } else {
+        process.env.ANTHROPIC_API_KEY = prevApiKey;
+      }
       server.close();
     }
   });

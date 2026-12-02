@@ -191,6 +191,7 @@ describe('target-bound manifest (TBX-R8, R9, R13)', () => {
       },
       { requiredChecks: [{ id: 'badcwd', command: 'true', cwd: '../escape' }] },
       { requiredChecks: [{ id: 'gitcwd', command: 'true', cwd: '.git' }] },
+      { requiredChecks: [{ id: 'blank', command: '   \t\n ', cwd: '.' }] },
       { maxAttempts: 0 },
       { maxAttempts: 4 },
       { perActionUsd: 4, totalUsd: 3 },
@@ -273,7 +274,33 @@ describe('target-bound manifest (TBX-R8, R9, R13)', () => {
       capabilities: { userns: true, pidns: true, netns: true },
     });
     expect(() => assertTargetBoundToolsAllowed(manifest.allowedTools, proof)).not.toThrow();
-    expectCode(() => assertTargetBoundToolsAllowed(['Write(.git/config)'], proof), 'TOOLS_UNCONFINED');
+    expect(() =>
+      assertTargetBoundToolsAllowed(['Read', 'Edit', 'Edit(./src/**)', 'Write(./src/**)', 'Write(.gitignore)', 'Write(.github/**)', 'Write'], proof),
+    ).not.toThrow();
+
+    for (const caps of [
+      { userns: false, pidns: true, netns: true },
+      { userns: true, pidns: false, netns: true },
+      { userns: true, pidns: true, netns: false },
+    ]) {
+      const partialProof = createSandboxPreflightProof({ adapter: 'bwrap', capabilities: caps });
+      expectCode(() => assertTargetBoundToolsAllowed(manifest.allowedTools, partialProof), 'SANDBOX_UNAVAILABLE');
+    }
+
+    for (const badWriteRule of [
+      'Write(.git/config)',
+      'Write(.git*)',
+      'Write(.git?)',
+      'Write(./**/.git*)',
+      'Write(*)',
+      'Write(./**)',
+      'Edit(*/config)',
+      'MultiEdit(.g[i]t/config)',
+      'Write({.git,src})',
+      'Write(src/../*)',
+    ]) {
+      expectCode(() => assertTargetBoundToolsAllowed([badWriteRule], proof), 'TOOLS_UNCONFINED');
+    }
   });
 
   it('static scan: backend/src/target-bound/*.ts never names bypassPermissions, realRun, workerCommand, or worktree add', () => {

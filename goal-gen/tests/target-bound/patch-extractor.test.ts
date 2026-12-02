@@ -170,15 +170,14 @@ describe('filtered candidate.patch extractor (TBX-R16, R17)', () => {
       const c = await materializeDetachedBaseCheckout({ targetRepository: targetRepo, baseSha });
       try {
         const mk = spawnSync('mkfifo', [path.join(c.checkoutPath, 'src', 'pipe')], { encoding: 'utf8' });
-        if (mk.status === 0) {
-          const res = extractFilteredCandidatePatch({
-            checkoutPath: c.checkoutPath,
-            baseGitDir: c.baseGitDir,
-            baseSha,
-            allowedPaths: ['src/**'],
-          });
-          expect(res).toMatchObject({ ok: false, reason: 'unsafe-allowed-path', evidence: { path: 'src/pipe', kind: 'fifo' } });
-        }
+        expect(mk.status, mk.stderr).toBe(0);
+        const res = extractFilteredCandidatePatch({
+          checkoutPath: c.checkoutPath,
+          baseGitDir: c.baseGitDir,
+          baseSha,
+          allowedPaths: ['src/**'],
+        });
+        expect(res).toMatchObject({ ok: false, reason: 'unsafe-allowed-path', evidence: { path: 'src/pipe', kind: 'fifo' } });
       } finally {
         await c.cleanup();
       }
@@ -260,6 +259,21 @@ describe('filtered candidate.patch extractor (TBX-R16, R17)', () => {
       'utf8',
     );
     expect(() => assertPatchTouchesOnlyAllowedPaths(symlinkPatch, ['src/**'])).toThrow(ObservedFixtureError);
+
+    const gitlinkPatch = Buffer.from(
+      [
+        'diff --git a/src/submod b/src/submod',
+        'new file mode 160000',
+        'index 0000000..1111111111111111111111111111111111111111',
+        '--- /dev/null',
+        '+++ b/src/submod',
+        '@@ -0,0 +1 @@',
+        '+Subproject commit 1111111111111111111111111111111111111111',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(() => assertPatchTouchesOnlyAllowedPaths(gitlinkPatch, ['src/**'])).toThrow(ObservedFixtureError);
   });
 
   it('allows hunk lines emitting --- / +++ while rejecting forged headers outside hunk boundaries', () => {

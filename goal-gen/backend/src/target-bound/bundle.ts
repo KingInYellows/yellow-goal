@@ -17,11 +17,19 @@ import {
   writeSync,
 } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { assertBundleBound } from '../cli/candidate-offline-bundle';
 import { CliUsageError, ObservedFixtureError } from '../cli/errors';
 import { DIRECTORY_NOFOLLOW_FLAGS, O_NOFOLLOW_FLAG, pathThroughFd } from '../cli/fd-path';
-import { implementationRevision, runtimeLabel, sha256Hex, type RuntimeLabel } from '../cli/implementation-revision';
+import {
+  ENGINE_SOURCES,
+  packageVersion,
+  runtimeLabel,
+  sha256File,
+  sha256Hex,
+  type RuntimeLabel,
+} from '../cli/implementation-revision';
 import type { RecorderInvocation } from '../cli/observed-fixture-decider';
 import type { ObservedCheckOutcome } from '../cli/observed-fixture-observer';
 import { verifyTargetBoundApprovalForReproduce } from '../cli/run-approval-verifier';
@@ -45,6 +53,34 @@ export const TARGET_BOUND_MANIFEST_NAME = 'manifest.json';
 export const TARGET_BOUND_PATCH_NAME = 'candidate.patch';
 export const MAX_TARGET_BOUND_BUNDLE_MANIFEST_BYTES = 16 * 1024 * 1024;
 export const MAX_TARGET_BOUND_BUNDLE_PATCH_BYTES = DEFAULT_MAX_CANDIDATE_PATCH_BYTES;
+
+export const TARGET_BOUND_ENGINE_SOURCES = [
+  ...ENGINE_SOURCES,
+  'backend/src/sandbox/types.ts',
+  'backend/src/sandbox/bwrap-sandbox-adapter.ts',
+  'backend/src/sandbox/index.ts',
+  'backend/src/target-bound/manifest.ts',
+  'backend/src/target-bound/checkout.ts',
+  'backend/src/target-bound/patch-extractor.ts',
+  'backend/src/target-bound/observer.ts',
+  'backend/src/target-bound/verifier.ts',
+  'backend/src/target-bound/bundle.ts',
+  'backend/src/target-bound/branch-publisher.ts',
+  'backend/src/target-bound/preflight.ts',
+  'backend/src/target-bound/index.ts',
+] as const;
+
+export function targetBoundSourceDigest(): string {
+  const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
+  const pieces = TARGET_BOUND_ENGINE_SOURCES.map(
+    (name) => `${name}:${sha256File(path.join(packageRoot, name))}`,
+  );
+  return sha256Hex(pieces.join('\n'));
+}
+
+export function targetBoundImplementationRevision(manifestHash: string): string {
+  return `goal-gen@${packageVersion()}#${sha256Hex(`${targetBoundSourceDigest()}:${manifestHash}`)}`;
+}
 
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -171,7 +207,7 @@ export function buildTargetBoundBundle(input: BuildTargetBoundBundleInput): Targ
 
   return {
     schemaVersion: TargetBoundBundleSchemaVersion,
-    implementationRevision: implementationRevision(input.manifestHash),
+    implementationRevision: targetBoundImplementationRevision(input.manifestHash),
     engineVersion: input.engineVersion,
     runtime: runtimeLabel(),
     approvalId: input.approvalId,
@@ -528,10 +564,7 @@ export async function reproduceTargetBoundBundle(
     ...(input.recorderInvoker !== undefined ? { recorderInvoker: input.recorderInvoker } : {}),
   });
 
-  if (
-    verification.candidateTree !== '' &&
-    (verification.candidateTree !== bundle.candidateTree || verification.candidateCommit !== bundle.candidateCommit)
-  ) {
+  if (verification.candidateTree !== bundle.candidateTree || verification.candidateCommit !== bundle.candidateCommit) {
     throw new ObservedFixtureError(
       'BUNDLE_INVALID',
       'reproduced candidateTree or candidateCommit does not match recorded bundle',

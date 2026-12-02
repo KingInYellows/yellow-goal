@@ -8,7 +8,7 @@
  * and never pushing remotely).
  */
 import path from 'node:path';
-import { RunApprovalError } from '../cli/errors';
+import { ObservedFixtureError, RunApprovalError } from '../cli/errors';
 import {
   assertSourceCanaryIntact,
   buildTargetBoundGitEnv,
@@ -19,12 +19,13 @@ import {
   runTargetBoundGitBuffer,
   type TargetSourceCanary,
 } from './checkout';
+import type { TargetBoundVerificationResult } from './verifier';
 
 const ZERO_OID = '0'.repeat(40);
 const SAFE_RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export function candidateRefName(runId: string): string {
-  if (!SAFE_RUN_ID.test(runId) || runId.includes('..') || runId.endsWith('.lock')) {
+  if (!SAFE_RUN_ID.test(runId) || runId.includes('..') || runId.endsWith('.') || runId.endsWith('.lock')) {
     throw new Error(`invalid runId for candidate ref: ${runId}`);
   }
   return `refs/heads/goal-gen/candidate/${runId}`;
@@ -55,6 +56,10 @@ export interface PublishCandidateBranchInput {
   readonly runId: string;
   readonly candidatePatch: Buffer;
   readonly expectedCandidateCommit: string;
+  readonly verification: Pick<
+    TargetBoundVerificationResult,
+    'accepted' | 'candidateCommit' | 'candidateTree' | 'roMountsMutated' | 'decision'
+  >;
   readonly canary: TargetSourceCanary;
 }
 
@@ -65,10 +70,42 @@ export interface PublishCandidateBranchResult {
 
 export async function publishCandidateBranch(
   input: PublishCandidateBranchInput,
+  options?: { readonly onAfterUpdateRef?: () => void | Promise<void> },
 ): Promise<PublishCandidateBranchResult> {
-  const refName = assertCandidateRefAbsent(input.targetRepository, input.runId);
-  assertSourceCanaryIntact(input.canary);
+  if (
+    !input.verification.accepted ||
+    !input.verification.decision.accepted ||
+    input.verification.roMountsMutated
+  ) {
+    throw new ObservedFixtureError(
+      'CANDIDATE_NOT_VERIFIED',
+      'refusing to publish candidate branch without an accepted, unmutated verification result',
+      {
+        accepted: input.verification.accepted,
+        decisionAccepted: input.verification.decision.accepted,
+        roMountsMutated: input.verification.roMountsMutated,
+        reasons: input.verification.decision.reasons,
+      },
+    );
+  }
+  if (input.verification.candidateCommit !== input.expectedCandidateCommit) {
+    throw new ObservedFixtureError(
+      'CANDIDATE_NOT_VERIFIED',
+      `verified candidateCommit ${input.verification.candidateCommit} does not match expectedCandidateCommit ${input.expectedCandidateCommit}`,
+    );
+  }
+
   const identity = resolveTargetRepoIdentity(input.targetRepository);
+  if (input.canary.targetRepository !== identity.repoPath || input.canary.gitDir !== identity.gitDir) {
+    throw new ObservedFixtureError('SOURCE_MUTATED', 'SourceCanary does not match targetRepository identity', {
+      expectedTargetRepository: identity.repoPath,
+      canaryTargetRepository: input.canary.targetRepository,
+      expectedGitDir: identity.gitDir,
+      canaryGitDir: input.canary.gitDir,
+    });
+  }
+  assertSourceCanaryIntact(input.canary);
+  const refName = assertCandidateRefAbsent(input.targetRepository, input.runId);
 
   const stage = await materializeDetachedBaseCheckout({
     targetRepository: input.targetRepository,
@@ -89,14 +126,21 @@ export async function publishCandidateBranch(
       throw new Error(`write-tree failed in publish stage: ${treeRes.stderr.trim()}`);
     }
     const candidateTree = treeRes.stdout.trim();
+    if (candidateTree !== input.verification.candidateTree) {
+      throw new ObservedFixtureError(
+        'CANDIDATE_NOT_VERIFIED',
+        `staged candidate tree ${candidateTree} does not match verified tree ${input.verification.candidateTree}`,
+      );
+    }
     const stagedCommit = createDeterministicCandidateCommit(
       stage.checkoutPath,
       candidateTree,
       input.baseSha,
       stageGitDir,
     );
-    if (stagedCommit !== input.expectedCandidateCommit) {
-      throw new Error(
+    if (stagedCommit !== input.verification.candidateCommit || stagedCommit !== input.expectedCandidateCommit) {
+      throw new ObservedFixtureError(
+        'CANDIDATE_NOT_VERIFIED',
         `staged candidate commit ${stagedCommit} does not match expected verified commit ${input.expectedCandidateCommit}`,
       );
     }
@@ -147,7 +191,19 @@ export async function publishCandidateBranch(
       throw new Error(`update-ref failed creating ${refName}: ${updateRef.stderr.trim()}`);
     }
 
-    assertSourceCanaryIntact(input.canary);
+    if (options?.onAfterUpdateRef !== undefined) {
+      await options.onAfterUpdateRef();
+    }
+
+    try {
+      assertSourceCanaryIntact(input.canary);
+    } catch (err) {
+      runTargetBoundGit(
+        [`--git-dir=${identity.gitDir}`, 'update-ref', '-d', refName, stagedCommit],
+        identity.repoPath,
+      );
+      throw err;
+    }
     return { refName, candidateCommit: stagedCommit };
   } finally {
     await stage.cleanup().catch(() => undefined);

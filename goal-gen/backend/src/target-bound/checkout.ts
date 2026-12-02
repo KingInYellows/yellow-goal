@@ -6,7 +6,7 @@
  * configures remotes or object alternates pointing back to targetRepository.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -38,6 +38,7 @@ export const INHERITED_GIT_ENV_VARS = [
   'GIT_QUARANTINE_PATH',
   'GIT_NAMESPACE',
   'GIT_PREFIX',
+  'GIT_TEMPLATE_DIR',
 ] as const;
 
 export function buildTargetBoundGitEnv(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -144,6 +145,31 @@ export function runTargetBoundGitBuffer(
   return {
     status: res.status ?? -1,
     stdout: Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? ''),
+    stderr: res.error ? `${stderr} ${res.error.message}`.trim() : stderr,
+  };
+}
+
+function runTargetBoundGitWithFd(
+  args: readonly string[],
+  cwd: string,
+  stdio: ['ignore' | number, 'ignore' | number, 'pipe'],
+  env?: NodeJS.ProcessEnv,
+): { status: number; stderr: string } {
+  const res = spawnSync(
+    'git',
+    ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args],
+    {
+      cwd,
+      env: env ?? buildTargetBoundGitEnv(),
+      stdio,
+      encoding: 'utf8',
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+    },
+  );
+  const stderr = typeof res.stderr === 'string' ? res.stderr : '';
+  return {
+    status: res.status ?? -1,
     stderr: res.error ? `${stderr} ${res.error.message}`.trim() : stderr,
   };
 }
@@ -317,42 +343,80 @@ export async function materializeDetachedBaseCheckout(
     mkdirSync(checkoutPath, { recursive: true, mode: 0o700 });
     mkdirSync(baseGitDir, { recursive: true, mode: 0o700 });
 
-    runGitUtf8OrThrow(['init', '-q'], checkoutPath);
-    runGitUtf8OrThrow(['init', '-q', '--bare'], baseGitDir);
+    runGitUtf8OrThrow(['init', '-q', '--template='], checkoutPath);
+    runGitUtf8OrThrow(['init', '-q', '--template=', '--bare'], baseGitDir);
 
-    const revListRes = runTargetBoundGitBuffer(
-      [`--git-dir=${identity.gitDir}`, 'rev-list', '--objects', '--no-walk', baseSha],
-      identity.repoPath,
-    );
-    if (revListRes.status !== 0) {
-      throw new Error(`rev-list failed for ${baseSha}: ${revListRes.stderr.trim()}`);
-    }
+    const revListPath = path.join(root, 'objects.list');
+    const packPath = path.join(root, 'base.pack');
+    try {
+      {
+        const revListOutFd = openSync(revListPath, 'wx', 0o600);
+        try {
+          const revListRes = runTargetBoundGitWithFd(
+            [`--git-dir=${identity.gitDir}`, 'rev-list', '--objects', '--no-walk', baseSha],
+            identity.repoPath,
+            ['ignore', revListOutFd, 'pipe'],
+          );
+          if (revListRes.status !== 0) {
+            throw new Error(`rev-list failed for ${baseSha}: ${revListRes.stderr.trim()}`);
+          }
+        } finally {
+          closeSync(revListOutFd);
+        }
+      }
 
-    const packRes = runTargetBoundGitBuffer(
-      [`--git-dir=${identity.gitDir}`, 'pack-objects', '-q', '--stdout'],
-      identity.repoPath,
-      { input: revListRes.stdout },
-    );
-    if (packRes.status !== 0) {
-      throw new Error(`pack-objects failed for ${baseSha}: ${packRes.stderr.trim()}`);
-    }
+      {
+        const revListInFd = openSync(revListPath, 'r');
+        const packOutFd = openSync(packPath, 'wx', 0o600);
+        try {
+          const packRes = runTargetBoundGitWithFd(
+            [`--git-dir=${identity.gitDir}`, 'pack-objects', '-q', '--stdout'],
+            identity.repoPath,
+            [revListInFd, packOutFd, 'pipe'],
+          );
+          if (packRes.status !== 0) {
+            throw new Error(`pack-objects failed for ${baseSha}: ${packRes.stderr.trim()}`);
+          }
+        } finally {
+          closeSync(revListInFd);
+          closeSync(packOutFd);
+        }
+      }
 
-    const unpackCheckout = runTargetBoundGitBuffer(
-      ['unpack-objects', '-q'],
-      checkoutPath,
-      { input: packRes.stdout },
-    );
-    if (unpackCheckout.status !== 0) {
-      throw new Error(`unpack-objects into checkout failed: ${unpackCheckout.stderr.trim()}`);
-    }
+      {
+        const packInFd = openSync(packPath, 'r');
+        try {
+          const unpackCheckout = runTargetBoundGitWithFd(
+            ['unpack-objects', '-q'],
+            checkoutPath,
+            [packInFd, 'ignore', 'pipe'],
+          );
+          if (unpackCheckout.status !== 0) {
+            throw new Error(`unpack-objects into checkout failed: ${unpackCheckout.stderr.trim()}`);
+          }
+        } finally {
+          closeSync(packInFd);
+        }
+      }
 
-    const unpackBase = runTargetBoundGitBuffer(
-      [`--git-dir=${baseGitDir}`, 'unpack-objects', '-q'],
-      root,
-      { input: packRes.stdout },
-    );
-    if (unpackBase.status !== 0) {
-      throw new Error(`unpack-objects into baseGitDir failed: ${unpackBase.stderr.trim()}`);
+      {
+        const packInFd = openSync(packPath, 'r');
+        try {
+          const unpackBase = runTargetBoundGitWithFd(
+            [`--git-dir=${baseGitDir}`, 'unpack-objects', '-q'],
+            root,
+            [packInFd, 'ignore', 'pipe'],
+          );
+          if (unpackBase.status !== 0) {
+            throw new Error(`unpack-objects into baseGitDir failed: ${unpackBase.stderr.trim()}`);
+          }
+        } finally {
+          closeSync(packInFd);
+        }
+      }
+    } finally {
+      rmSync(revListPath, { force: true });
+      rmSync(packPath, { force: true });
     }
 
     const checkoutGitDir = path.join(checkoutPath, '.git');
