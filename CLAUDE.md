@@ -27,8 +27,8 @@ What sits at this root and why:
   base branch. Use the repository merge check below before each merge.
 - `yellow-plugins.example.md` shows the per-checkout setup for yellow-review.
   Copy it to the ignored `yellow-plugins.local.md` when provisioning a review
-  checkout and verify the approver login. The cloud SessionStart hook writes
-  `review_pipeline: workflow` into it only when no local config exists.
+  checkout and verify the approver login. The cloud SessionStart hook seeds the
+  Phase 1 setting (`review_pipeline: workflow`) only when no local config exists.
 - `docs/01`–`08` — research knowledge base that `goal-gen/docs/prd.md` (the
   product source of truth) and the specs cross-link to.
 - `HANDOFF-PROMPT.md` — superseded; provenance only.
