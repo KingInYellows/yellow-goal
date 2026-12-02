@@ -100,7 +100,7 @@ const RESERVED_SANDBOX_MOUNT_TARGETS = new Set([
 
 interface LiveSandboxEntry {
   bwrapPid: number;
-  getInnerPid1: () => number | undefined;
+  getInnerPid1: () => { pid: number; start: string | undefined } | undefined;
   sweepDescendants: () => boolean;
 }
 
@@ -113,7 +113,7 @@ function registerLiveSandbox(entry: LiveSandboxEntry): void {
       for (const live of liveSandboxes) {
         const innerPid1 = live.getInnerPid1();
         if (innerPid1 !== undefined) {
-          safeKillPid(innerPid1, 'SIGKILL');
+          safeKillVerifiedPid(innerPid1.pid, innerPid1.start, 'SIGKILL');
         }
         safeKillGroup(live.bwrapPid, 'SIGKILL');
         live.sweepDescendants();
@@ -128,8 +128,19 @@ function safeKillPid(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(pid, signal);
   } catch {
-    // ESRCH / EPERM
+    // Ignore ESRCH / EPERM
   }
+}
+
+function safeKillVerifiedPid(
+  pid: number,
+  expectedStart: string | undefined,
+  signal: NodeJS.Signals,
+): void {
+  if (!PROC_AVAILABLE || expectedStart === undefined) return;
+  const stat = readProcStat(pid);
+  if (stat === undefined || stat.start !== expectedStart || !isLiveState(stat.state)) return;
+  safeKillPid(pid, signal);
 }
 
 function safeKillGroup(pgid: number, signal: NodeJS.Signals): void {
@@ -503,6 +514,45 @@ interface ResolvedRoMount {
   readonly isDirectory: boolean;
 }
 
+function getHostHomeCandidates(): string[] {
+  const candidates: string[] = [];
+  if (process.env.HOME) {
+    const resolved = path.resolve(process.env.HOME);
+    candidates.push(resolved);
+    const real = safeRealpath(process.env.HOME);
+    if (real !== null && real !== resolved) {
+      candidates.push(real);
+    }
+  }
+  return candidates;
+}
+
+function assertNotSensitiveHostPath(rawSource: string, canonicalSource: string, label: string): void {
+  for (const hostHome of getHostHomeCandidates()) {
+    if (canonicalSource === hostHome || isSameOrInside(canonicalSource, hostHome)) {
+      throw new Error(`${label} must not expose host HOME: ${rawSource}`);
+    }
+    for (const sensitive of FORBIDDEN_VERIFIER_HOST_DIRS) {
+      const sensitivePath = path.join(hostHome, sensitive);
+      if (
+        canonicalSource === sensitivePath ||
+        isSameOrInside(sensitivePath, canonicalSource) ||
+        isSameOrInside(canonicalSource, sensitivePath)
+      ) {
+        throw new Error(`${label} must not expose credential directory or file: ${rawSource}`);
+      }
+    }
+    const claudeLocalShare = path.join(hostHome, '.local', 'share', 'claude');
+    if (
+      canonicalSource === claudeLocalShare ||
+      isSameOrInside(claudeLocalShare, canonicalSource) ||
+      isSameOrInside(canonicalSource, claudeLocalShare)
+    ) {
+      throw new Error(`${label} must not expose credential directory: ${rawSource}`);
+    }
+  }
+}
+
 function validateAndSortRoMounts(
   checkoutPath: string,
   canonicalCheckout: string,
@@ -521,6 +571,7 @@ function validateAndSortRoMounts(
       throw new Error(`roMount source must be a regular file or directory: ${mount.source}`);
     }
     const canonicalSource = realpathSync(mount.source);
+    assertNotSensitiveHostPath(mount.source, canonicalSource, 'roMount source');
     const rawTarget = mount.target ?? mount.source;
     const resolvedTarget = resolveTargetInsideCheckout(checkoutPath, canonicalCheckout, rawTarget);
     const rel = path.relative(canonicalCheckout, resolvedTarget);
@@ -637,12 +688,11 @@ function appendExtraRoBinds(
   extraRoBinds: readonly SandboxReadOnlyMount[] | undefined,
   checkoutPath: string,
   canonicalCheckout: string,
-  rejectSensitiveHome: boolean,
+  profileLabel: 'worker' | 'verifier',
   sandboxHome?: string,
 ): void {
   if (!extraRoBinds) return;
   const resolvedCheckout = path.resolve(checkoutPath);
-  const hostHome = process.env.HOME ? safeRealpath(process.env.HOME) : null;
   for (const bind of extraRoBinds) {
     const lst = safeLstat(bind.source);
     const st = safeStat(bind.source);
@@ -650,21 +700,7 @@ function appendExtraRoBinds(
       throw new Error(`extraRoBinds source does not exist: ${bind.source}`);
     }
     const canonicalSource = realpathSync(bind.source);
-    if (rejectSensitiveHome && hostHome !== null) {
-      if (canonicalSource === hostHome || isSameOrInside(canonicalSource, hostHome)) {
-        throw new Error(`verifier extraRoBinds must not expose host HOME: ${bind.source}`);
-      }
-      for (const sensitive of FORBIDDEN_VERIFIER_HOST_DIRS) {
-        const sensitivePath = path.join(hostHome, sensitive);
-        if (canonicalSource === sensitivePath || isSameOrInside(sensitivePath, canonicalSource)) {
-          throw new Error(`verifier extraRoBinds must not expose credential directory or file: ${bind.source}`);
-        }
-      }
-      const claudeLocalShare = path.join(hostHome, '.local', 'share', 'claude');
-      if (canonicalSource === claudeLocalShare || isSameOrInside(claudeLocalShare, canonicalSource)) {
-        throw new Error(`verifier extraRoBinds must not expose credential directory: ${bind.source}`);
-      }
-    }
+    assertNotSensitiveHostPath(bind.source, canonicalSource, `${profileLabel} extraRoBinds`);
     if (bind.target !== undefined && !path.isAbsolute(bind.target)) {
       throw new Error(`extraRoBinds target must be an absolute path outside checkoutPath (use roMounts): ${bind.target}`);
     }
@@ -930,7 +966,7 @@ export function buildWorkerBwrapArgs(
     profile.extraRoBinds,
     profile.checkoutPath,
     canonicalCheckout,
-    false,
+    'worker',
     sandboxHome,
   );
 
@@ -986,7 +1022,7 @@ export function buildVerifierBwrapArgs(
       args.push('--ro-bind', prefix, prefix);
     }
   }
-  appendExtraRoBinds(args, seenTargets, profile.extraRoBinds, profile.checkoutPath, canonicalCheckout, true);
+  appendExtraRoBinds(args, seenTargets, profile.extraRoBinds, profile.checkoutPath, canonicalCheckout, 'verifier');
 
   // Mount RW checkout BEFORE checkout roMounts so kernel MS_RDONLY overlays win.
   args.push('--bind', canonicalCheckout, canonicalCheckout);
@@ -1154,6 +1190,7 @@ async function waitForSandboxGone(
 
 interface JsonStatusState {
   childPid?: number;
+  childPidStart?: string;
   exitCode?: number;
 }
 
@@ -1260,7 +1297,11 @@ function spawnBwrapProcess(
           try {
             const parsed = JSON.parse(line) as Record<string, unknown>;
             if (typeof parsed['child-pid'] === 'number' && Number.isInteger(parsed['child-pid'])) {
-              jsonStatus.childPid = parsed['child-pid'];
+              const innerPid = parsed['child-pid'];
+              if (jsonStatus.childPid !== innerPid || jsonStatus.childPidStart === undefined) {
+                jsonStatus.childPid = innerPid;
+                jsonStatus.childPidStart = PROC_AVAILABLE ? readProcStat(innerPid)?.start : undefined;
+              }
             }
             if (typeof parsed['exit-code'] === 'number' && Number.isInteger(parsed['exit-code'])) {
               jsonStatus.exitCode = parsed['exit-code'];
@@ -1292,7 +1333,10 @@ function spawnBwrapProcess(
       bwrapPid > 0
         ? {
             bwrapPid,
-            getInnerPid1: () => jsonStatus.childPid,
+            getInnerPid1: () =>
+              jsonStatus.childPid !== undefined
+                ? { pid: jsonStatus.childPid, start: jsonStatus.childPidStart }
+                : undefined,
             sweepDescendants: () => tracker.sweep(),
           }
         : undefined;
@@ -1312,8 +1356,8 @@ function spawnBwrapProcess(
       child.once('exit', () => {
         if (snapshotTimer) clearInterval(snapshotTimer);
         if (jsonStatus.childPid !== undefined) {
-          // If inner PID 1 somehow survived bwrap monitor exit, zap its PID namespace.
-          safeKillPid(jsonStatus.childPid, 'SIGKILL');
+          // If inner PID 1 somehow survived bwrap monitor exit, zap its PID namespace only if start matches.
+          safeKillVerifiedPid(jsonStatus.childPid, jsonStatus.childPidStart, 'SIGKILL');
         }
         tracker.sweep();
         if (processGroupAlive(bwrapPid)) safeKillGroup(bwrapPid, 'SIGKILL');
@@ -1331,7 +1375,7 @@ function spawnBwrapProcess(
     const hardKill = (): void => {
       if (jsonStatus.childPid !== undefined) {
         // SIGKILL to PID 1 of --unshare-pid triggers kernel zap_pid_ns_processes across all descendants.
-        safeKillPid(jsonStatus.childPid, 'SIGKILL');
+        safeKillVerifiedPid(jsonStatus.childPid, jsonStatus.childPidStart, 'SIGKILL');
       }
       if (bwrapPid > 0) {
         safeKillGroup(bwrapPid, 'SIGKILL');
@@ -1439,7 +1483,7 @@ function spawnBwrapProcess(
       }
 
       if (jsonStatus.childPid !== undefined) {
-        safeKillPid(jsonStatus.childPid, 'SIGKILL');
+        safeKillVerifiedPid(jsonStatus.childPid, jsonStatus.childPidStart, 'SIGKILL');
       }
       tracker.sweep();
       if (processGroupAlive(bwrapPid)) safeKillGroup(bwrapPid, 'SIGKILL');

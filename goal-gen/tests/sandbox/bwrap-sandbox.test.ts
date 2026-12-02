@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -806,6 +807,92 @@ describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TB
           { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
         ),
       ).toThrow(/credential/);
+
+      // worker extraRoBinds also rejects host HOME, credential dirs, and ~/.local{,/share/claude}
+      const sshDir = path.join(fakeHome, '.ssh');
+      const awsDir = path.join(fakeHome, '.aws');
+      const claudeDir = path.join(fakeHome, '.claude');
+      const localShareClaude = path.join(fakeHome, '.local', 'share', 'claude');
+      mkdirSync(sshDir, { recursive: true });
+      mkdirSync(awsDir, { recursive: true });
+      mkdirSync(claudeDir, { recursive: true });
+      mkdirSync(localShareClaude, { recursive: true });
+
+      expect(() =>
+        buildWorkerBwrapArgs(
+          {
+            checkoutPath: realCheckout,
+            roMounts: [],
+            authMode: 'subscription',
+            extraRoBinds: [{ source: fakeHome }],
+          },
+          { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+        ),
+      ).toThrow(/host HOME/);
+
+      for (const forbiddenSource of [
+        sshDir,
+        awsDir,
+        claudeDir,
+        localShareClaude,
+        path.join(fakeHome, '.local'),
+      ]) {
+        expect(() =>
+          buildWorkerBwrapArgs(
+            {
+              checkoutPath: realCheckout,
+              roMounts: [],
+              authMode: 'subscription',
+              extraRoBinds: [{ source: forbiddenSource }],
+            },
+            { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+          ),
+        ).toThrow(/credential/);
+      }
+
+      // roMounts also rejects host HOME and credential paths in both worker and verifier profiles
+      for (const badMount of [fakeHome, awsDir, sshDir, claudeDir]) {
+        expect(() =>
+          buildWorkerBwrapArgs(
+            {
+              checkoutPath: realCheckout,
+              roMounts: [{ source: badMount, target: 'deps' }],
+              authMode: 'subscription',
+            },
+            { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+          ),
+        ).toThrow(/roMount source must not expose/);
+        expect(() =>
+          buildVerifierBwrapArgs(
+            {
+              checkoutPath: realCheckout,
+              roMounts: [{ source: badMount, target: 'deps' }],
+            },
+            { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+          ),
+        ).toThrow(/roMount source must not expose/);
+      }
+
+      // Non-sensitive subdirectories under $HOME (e.g. $HOME/projects/repo/node_modules) remain permitted
+      const safeHomeSubdir = path.join(fakeHome, 'projects', 'repo', 'node_modules');
+      mkdirSync(safeHomeSubdir, { recursive: true });
+      const workerSafeArgs = buildWorkerBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [{ source: safeHomeSubdir, target: 'node_modules' }],
+          authMode: 'subscription',
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      );
+      expect(workerSafeArgs).toContain(realpathSync(safeHomeSubdir));
+      const verifierSafeArgs = buildVerifierBwrapArgs(
+        {
+          checkoutPath: realCheckout,
+          roMounts: [{ source: safeHomeSubdir, target: 'node_modules' }],
+        },
+        { command: 'true', args: [], cwd: realCheckout, timeoutMs: 1_000 },
+      );
+      expect(verifierSafeArgs).toContain(realpathSync(safeHomeSubdir));
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
