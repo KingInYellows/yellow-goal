@@ -565,14 +565,19 @@ export async function reproduceTargetBoundBundle(
   });
 
   if (verification.candidateTree !== bundle.candidateTree || verification.candidateCommit !== bundle.candidateCommit) {
+    const earlyReasonsSuffix =
+      verification.candidateTree === '' && verification.decision.reasons.length > 0
+        ? ` (verification rejected before tree materialization: ${verification.decision.reasons.join('; ')})`
+        : '';
     throw new ObservedFixtureError(
       'BUNDLE_INVALID',
-      'reproduced candidateTree or candidateCommit does not match recorded bundle',
+      `reproduced candidateTree or candidateCommit does not match recorded bundle${earlyReasonsSuffix}`,
       {
         expectedTree: bundle.candidateTree,
         actualTree: verification.candidateTree,
         expectedCommit: bundle.candidateCommit,
         actualCommit: verification.candidateCommit,
+        ...(verification.decision.reasons.length > 0 ? { reasons: verification.decision.reasons } : {}),
       },
     );
   }

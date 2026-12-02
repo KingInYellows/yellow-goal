@@ -200,8 +200,9 @@ export async function verifyTargetBoundApproval(
 
 /**
  * Validates a target-bound approval file for fresh-process `acceptance reproduce` (`TBX-R21`),
- * verifying schema, self-hash, `requiredChecksDigest`, engineVersion, and expiry shape without
- * rejecting consumed markers or post-run wall-clock expiry.
+ * verifying schema, self-hash, `requiredChecksDigest`, internal `record.engineVersion === record.manifest.engineVersion`
+ * consistency, and expiry shape without checking against the running engine version or rejecting
+ * consumed markers / post-run wall-clock expiry.
  */
 export async function verifyTargetBoundApprovalForReproduce(
   approvalPath: string | undefined,

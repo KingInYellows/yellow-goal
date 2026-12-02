@@ -349,7 +349,8 @@ describe('target-bound bundle & reproduction (TBX-R20, R21)', () => {
       (err: unknown) =>
         err instanceof ObservedFixtureError &&
         err.code === 'BUNDLE_INVALID' &&
-        err.message.includes('candidateTree or candidateCommit does not match'),
+        err.message.includes('candidateTree or candidateCommit does not match') &&
+        err.message.includes('patch-apply-failed'),
     );
 
     // Missing COMPLETE -> BUNDLE_INCOMPLETE

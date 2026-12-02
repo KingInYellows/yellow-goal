@@ -288,4 +288,45 @@ describe('non-force local candidate branch publisher (TBX-R27)', () => {
     const check = spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', candidateRefName(runId)]);
     expect(check.status).toBe(1);
   });
+
+  it('rejects a forged/cloned verification object or mismatched candidatePatch even when accepted=true', async () => {
+    const canary = captureSourceCanary(targetRepo);
+    const clonedVerification: TargetBoundVerificationResult = {
+      ...verification,
+      decision: { ...verification.decision, reasons: [...verification.decision.reasons] },
+    };
+
+    await expect(
+      publishCandidateBranch({
+        targetRepository: targetRepo,
+        baseSha,
+        runId: 'run-forged-verif',
+        candidatePatch,
+        expectedCandidateCommit,
+        verification: clonedVerification,
+        canary,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof ObservedFixtureError && err.code === 'CANDIDATE_NOT_VERIFIED');
+
+    const alteredPatch = Buffer.from(`${candidatePatch.toString('utf8')}\n`, 'utf8');
+    await expect(
+      publishCandidateBranch({
+        targetRepository: targetRepo,
+        baseSha,
+        runId: 'run-mismatched-patch',
+        candidatePatch: alteredPatch,
+        expectedCandidateCommit,
+        verification,
+        canary,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof ObservedFixtureError && err.code === 'CANDIDATE_NOT_VERIFIED');
+
+    expect(
+      spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', candidateRefName('run-forged-verif')]).status,
+    ).toBe(1);
+    expect(
+      spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', candidateRefName('run-mismatched-patch')])
+        .status,
+    ).toBe(1);
+  });
 });

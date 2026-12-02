@@ -6,6 +6,7 @@
  * on the staged tree, executes requiredChecks via observeTargetBoundCheckout (bwrap --unshare-net),
  * and produces a VS-04 decision without ever touching targetRepository.
  */
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { MUTATED_CANDIDATE_REASON } from '../cli/acceptance-evidence';
 import type { RecorderInvocation } from '../cli/observed-fixture-decider';
@@ -15,6 +16,7 @@ import {
   buildTargetBoundGitEnv,
   createDeterministicCandidateCommit,
   materializeDetachedBaseCheckout,
+  resolveTargetRepoIdentity,
   runTargetBoundGit,
   runTargetBoundGitBuffer,
 } from './checkout';
@@ -50,6 +52,22 @@ export interface TargetBoundVerificationResult {
   readonly outcomes: ObservedCheckOutcome[];
   readonly recorder: RecorderInvocation | null;
   readonly decision: { readonly accepted: boolean; readonly reasons: string[] };
+}
+
+export interface IssuedVerificationProof {
+  readonly targetRepository: string;
+  readonly baseSha: string;
+  readonly candidatePatchSha256: string;
+  readonly candidateTree: string;
+  readonly candidateCommit: string;
+}
+
+const issuedVerificationProofs = new WeakMap<TargetBoundVerificationResult, IssuedVerificationProof>();
+
+export function getIssuedVerificationProof(
+  result: TargetBoundVerificationResult,
+): IssuedVerificationProof | undefined {
+  return issuedVerificationProofs.get(result);
 }
 
 function decideTargetBoundObservation(observation: TargetBoundObservationResult): {
@@ -257,8 +275,19 @@ export async function verifyTargetBoundPatch(
       }
       for (const entry of lsFiles.stdout.split('\0')) {
         if (entry === '') continue;
-        const match = /^([0-7]{6})\s+[0-9a-f]{40}\s+\d+\t(.+)$/.exec(entry);
-        if (match === null) continue;
+        const match = /^([0-7]{6})\s+[0-9a-f]{40}\s+\d+\t([\s\S]+)$/.exec(entry);
+        if (match === null) {
+          return {
+            accepted: false,
+            candidateTree: '',
+            candidateCommit: '',
+            roMountsProvenanceDigest,
+            roMountsMutated: false,
+            outcomes: [],
+            recorder: null,
+            decision: { accepted: false, reasons: ['unparseable-index-entry'] },
+          };
+        }
         const [, mode, rel] = match;
         if (rel !== undefined && changedSet.has(rel) && (mode === '120000' || mode === '160000')) {
           return {
@@ -359,7 +388,7 @@ export async function verifyTargetBoundPatch(
     });
 
     const decision = decideTargetBoundObservation(observation);
-    return {
+    const result: TargetBoundVerificationResult = {
       accepted: decision.accepted,
       candidateTree,
       candidateCommit,
@@ -369,6 +398,16 @@ export async function verifyTargetBoundPatch(
       recorder: observation.recorder,
       decision,
     };
+    if (result.accepted && result.decision.accepted && !result.roMountsMutated) {
+      issuedVerificationProofs.set(result, {
+        targetRepository: resolveTargetRepoIdentity(input.targetRepository).repoPath,
+        baseSha: input.baseSha,
+        candidatePatchSha256: createHash('sha256').update(input.candidatePatch).digest('hex'),
+        candidateTree,
+        candidateCommit,
+      });
+    }
+    return result;
   } finally {
     await checkout.cleanup().catch(() => undefined);
   }

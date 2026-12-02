@@ -7,6 +7,7 @@
  * the candidate ref with old-oid 0{40} (never force-updating, never modifying HEAD/index/worktree,
  * and never pushing remotely).
  */
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { ObservedFixtureError, RunApprovalError } from '../cli/errors';
 import {
@@ -19,7 +20,7 @@ import {
   runTargetBoundGitBuffer,
   type TargetSourceCanary,
 } from './checkout';
-import type { TargetBoundVerificationResult } from './verifier';
+import { getIssuedVerificationProof, type TargetBoundVerificationResult } from './verifier';
 
 const ZERO_OID = '0'.repeat(40);
 const SAFE_RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -56,10 +57,7 @@ export interface PublishCandidateBranchInput {
   readonly runId: string;
   readonly candidatePatch: Buffer;
   readonly expectedCandidateCommit: string;
-  readonly verification: Pick<
-    TargetBoundVerificationResult,
-    'accepted' | 'candidateCommit' | 'candidateTree' | 'roMountsMutated' | 'decision'
-  >;
+  readonly verification: TargetBoundVerificationResult;
   readonly canary: TargetSourceCanary;
 }
 
@@ -96,6 +94,25 @@ export async function publishCandidateBranch(
   }
 
   const identity = resolveTargetRepoIdentity(input.targetRepository);
+  const proof = getIssuedVerificationProof(input.verification);
+  const patchSha256 = createHash('sha256').update(input.candidatePatch).digest('hex');
+  if (
+    proof === undefined ||
+    proof.targetRepository !== identity.repoPath ||
+    proof.baseSha !== input.baseSha ||
+    proof.candidatePatchSha256 !== patchSha256 ||
+    proof.candidateTree !== input.verification.candidateTree ||
+    proof.candidateCommit !== input.expectedCandidateCommit
+  ) {
+    throw new ObservedFixtureError(
+      'CANDIDATE_NOT_VERIFIED',
+      'verification result does not carry a matching verifier-issued proof for this targetRepository, baseSha, and candidatePatch',
+      {
+        hasProof: proof !== undefined,
+        expectedCandidateCommit: input.expectedCandidateCommit,
+      },
+    );
+  }
   if (input.canary.targetRepository !== identity.repoPath || input.canary.gitDir !== identity.gitDir) {
     throw new ObservedFixtureError('SOURCE_MUTATED', 'SourceCanary does not match targetRepository identity', {
       expectedTargetRepository: identity.repoPath,
@@ -198,10 +215,23 @@ export async function publishCandidateBranch(
     try {
       assertSourceCanaryIntact(input.canary);
     } catch (err) {
-      runTargetBoundGit(
+      const rollback = runTargetBoundGit(
         [`--git-dir=${identity.gitDir}`, 'update-ref', '-d', refName, stagedCommit],
         identity.repoPath,
       );
+      if (rollback.status !== 0) {
+        const baseMessage = err instanceof Error ? err.message : String(err);
+        throw new ObservedFixtureError(
+          'SOURCE_MUTATED',
+          `${baseMessage}; failed to roll back candidate ref ${refName} (exit ${rollback.status})`,
+          {
+            ...(err instanceof ObservedFixtureError && err.details ? err.details : {}),
+            leftoverCandidateRef: refName,
+            rollbackExitStatus: rollback.status,
+            rollbackStderr: rollback.stderr.trim(),
+          },
+        );
+      }
       throw err;
     }
     return { refName, candidateCommit: stagedCommit };
