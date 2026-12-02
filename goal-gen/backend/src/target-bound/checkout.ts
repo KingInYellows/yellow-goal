@@ -366,9 +366,11 @@ export async function materializeDetachedBaseCheckout(
       }
 
       {
-        const revListInFd = openSync(revListPath, 'r');
-        const packOutFd = openSync(packPath, 'wx', 0o600);
+        let revListInFd: number | undefined;
+        let packOutFd: number | undefined;
         try {
+          revListInFd = openSync(revListPath, 'r');
+          packOutFd = openSync(packPath, 'wx', 0o600);
           const packRes = runTargetBoundGitWithFd(
             [`--git-dir=${identity.gitDir}`, 'pack-objects', '-q', '--stdout'],
             identity.repoPath,
@@ -378,8 +380,15 @@ export async function materializeDetachedBaseCheckout(
             throw new Error(`pack-objects failed for ${baseSha}: ${packRes.stderr.trim()}`);
           }
         } finally {
-          closeSync(revListInFd);
-          closeSync(packOutFd);
+          try {
+            if (revListInFd !== undefined) {
+              closeSync(revListInFd);
+            }
+          } finally {
+            if (packOutFd !== undefined) {
+              closeSync(packOutFd);
+            }
+          }
         }
       }
 

@@ -76,7 +76,16 @@ function isInsideRoMount(relPath: string, roMounts: readonly string[]): boolean 
 export function computeRoMountsProvenanceDigest(targetRepository: string, roMounts: readonly string[]): string {
   const normalized = [...new Set(roMounts.map(normalizeRoMountPath))].sort();
   validateTargetBoundRoMounts(targetRepository, normalized);
-  const canonRepo = realpathSync(targetRepository);
+  let canonRepo: string;
+  try {
+    canonRepo = realpathSync(targetRepository);
+  } catch (err) {
+    throw new RunApprovalError(
+      'RO_MOUNT_INVALID',
+      `targetRepository '${targetRepository}' is not accessible: ${err instanceof Error ? err.message : String(err)}`,
+      { targetRepository },
+    );
+  }
   if (normalized.length === 0) {
     return sha256Hex('roMounts:empty\n');
   }
@@ -99,19 +108,48 @@ export function computeRoMountsProvenanceDigest(targetRepository: string, roMoun
           path: rel,
         });
       }
-      lines.push(`S:${rel}:${readlinkSync(full)}`);
+      let linkTarget: string;
+      try {
+        linkTarget = readlinkSync(full);
+      } catch (err) {
+        throw new RunApprovalError(
+          'RO_MOUNT_INVALID',
+          `roMount symlink disappeared during provenance digest: ${rel} (${err instanceof Error ? err.message : String(err)})`,
+          { path: rel },
+        );
+      }
+      lines.push(`S:${rel}:${linkTarget}`);
       return;
     }
     if (st.isDirectory()) {
       lines.push(`D:${rel}:${(st.mode & 0o7777).toString(8)}`);
-      const children = readdirSync(full).sort();
+      let children: string[];
+      try {
+        children = readdirSync(full).sort();
+      } catch (err) {
+        throw new RunApprovalError(
+          'RO_MOUNT_INVALID',
+          `roMount directory disappeared during provenance digest: ${rel} (${err instanceof Error ? err.message : String(err)})`,
+          { path: rel },
+        );
+      }
       for (const child of children) {
         visit(mountRoot, path.join(full, child), `${rel}/${child}`);
       }
       return;
     }
     if (st.isFile()) {
-      lines.push(`F:${rel}:${(st.mode & 0o7777).toString(8)}:${sha256File(full)}`);
+      let digest: string;
+      try {
+        digest = sha256File(full);
+      } catch (err) {
+        throw new RunApprovalError(
+          'RO_MOUNT_INVALID',
+          `roMount file disappeared during provenance digest: ${rel} (${err instanceof Error ? err.message : String(err)})`,
+          { path: rel },
+        );
+      }
+      lines.push(`F:${rel}:${(st.mode & 0o7777).toString(8)}:${digest}`);
       return;
     }
     throw new RunApprovalError('RO_MOUNT_INVALID', `unsupported entry type inside roMount: ${rel}`, { path: rel });
@@ -119,7 +157,22 @@ export function computeRoMountsProvenanceDigest(targetRepository: string, roMoun
 
   for (const mount of normalized) {
     const mountFull = path.join(canonRepo, mount);
-    const mountRoot = realpathSync(mountFull);
+    let mountRoot: string;
+    try {
+      mountRoot = realpathSync(mountFull);
+    } catch (err) {
+      throw new RunApprovalError(
+        'RO_MOUNT_INVALID',
+        `roMount cannot be resolved during provenance digest: ${mount} (${err instanceof Error ? err.message : String(err)})`,
+        { path: mount },
+      );
+    }
+    if (mountRoot !== mountFull || !isSameOrInside(mountRoot, canonRepo) || mountRoot === canonRepo) {
+      throw new RunApprovalError('RO_MOUNT_INVALID', `roMount resolves outside targetRepository: ${mount}`, {
+        path: mount,
+        resolvedFull: mountRoot,
+      });
+    }
     visit(mountRoot, mountFull, mount);
   }
   return sha256Hex(`${lines.join('\n')}\n`);

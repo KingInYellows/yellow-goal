@@ -4,12 +4,27 @@
  * exclusion + provenance drift detection, and real bwrap --unshare-net fixtures.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { appendFile, chmod, cp, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const manifestHooks = vi.hoisted(() => ({
+  afterValidateRoMounts: undefined as (() => void) | undefined,
+}));
+
+vi.mock('../../backend/src/target-bound/manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../backend/src/target-bound/manifest')>();
+  return {
+    ...actual,
+    validateTargetBoundRoMounts: (targetRepository: string, roMounts: readonly string[]) => {
+      actual.validateTargetBoundRoMounts(targetRepository, roMounts);
+      manifestHooks.afterValidateRoMounts?.();
+    },
+  };
+});
 import { MUTATED_CANDIDATE_REASON } from '../../backend/src/cli/acceptance-evidence';
 import { RunApprovalError } from '../../backend/src/cli/errors';
 import { BwrapSandboxAdapter } from '../../backend/src/sandbox/bwrap-sandbox-adapter';
@@ -94,6 +109,7 @@ let baseSha: string;
 let candidatePatch: Buffer;
 
 beforeEach(async () => {
+  manifestHooks.afterValidateRoMounts = undefined;
   tempDir = realpathSync(await mkdtemp(path.join(tmpdir(), 'goal-gen-tbx-verify-')));
   targetRepo = path.join(tempDir, 'target');
   await mkdir(path.join(targetRepo, 'src'), { recursive: true });
@@ -125,6 +141,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  manifestHooks.afterValidateRoMounts = undefined;
   await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -303,6 +320,26 @@ describe('clean-checkout offline verifier (TBX-R18, R19)', () => {
       expect(err).toBeInstanceOf(RunApprovalError);
       expect((err as RunApprovalError).code).toBe('RO_MOUNT_INVALID');
     }
+  });
+
+  it('converts TOCTOU disappearance of a validated roMount directory to RunApprovalError RO_MOUNT_INVALID (cubic P2)', async () => {
+    const toctouRepo = path.join(tempDir, 'toctou-ro-repo');
+    await mkdir(path.join(toctouRepo, 'deps'), { recursive: true });
+    await writeFile(path.join(toctouRepo, 'deps', 'tool.js'), 'console.log("ok");\n', 'utf8');
+
+    const depsDir = path.join(toctouRepo, 'deps');
+    manifestHooks.afterValidateRoMounts = () => {
+      rmSync(depsDir, { recursive: true, force: true });
+    };
+
+    let caught: unknown;
+    try {
+      computeRoMountsProvenanceDigest(toctouRepo, ['deps']);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(RunApprovalError);
+    expect((caught as RunApprovalError).code).toBe('RO_MOUNT_INVALID');
   });
 
   it('verifies SQL -- comment deletions, TS ++ additions, and UTF-8 paths even under GIT_CONFIG_* poisoning', async () => {
