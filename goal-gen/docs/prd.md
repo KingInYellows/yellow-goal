@@ -209,7 +209,7 @@ outcomes against identified candidate content, not from the worker's self-report
 GitHub-via-`gh`) plus a plain-English goal and emits a schema-valid, tamper-evident, verified
 ZIP implementation packet (`repository-goal-packet@1`) containing reports, typed contracts, an
 append-only evidence ledger, bounded research records, a tailored master implementation prompt
-(default orchestration profile `claude-fable-opus-sonnet@2`, ADR-0022: Fable 5.1 lead, Opus 5.5
+(default orchestration profile `claude-fable-opus-sonnet@2`, ADR-0023: Fable 5.1 lead, Opus 5.5
 investigation/verification, Sonnet 5.5 implementation, Haiku 5.5 evidence mapping), validation plan, human gates, launch
 scripts, manifest, and checksums. Compiler mode never mutates target repositories; unknown
 permission/orchestration profiles are rejected fail-closed; actual implementation, push, merge,

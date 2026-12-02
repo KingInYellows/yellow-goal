@@ -64,7 +64,7 @@ silently validate a different request than the one it supplied.
 
 ## Orchestration profile
 
-Default profile `claude-fable-opus-sonnet@2` (ADR-0022; contracts in `contracts/`; golden test pins the resolution):
+Default profile `claude-fable-opus-sonnet@2` (ADR-0023; contracts in `contracts/`; golden test pins the resolution):
 
 - lead → `claude-fable-5-1` (sole lead, final integrator)
 - architecture, security, complex-debugging, release-review → `claude-opus-5-5`

@@ -1,6 +1,6 @@
 # 0015 — Packet-compiler provider seams reuse `claude -p`; permission modes fail closed
 
-- Status: accepted
+- Status: superseded by ADR-0023
 - Date: 2026-08-22
 
 ## Context

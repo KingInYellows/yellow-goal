@@ -4,7 +4,7 @@ date: 2026-12-02
 decision-makers: KingInYellow
 ---
 
-# 0022. Default orchestration profile moves to `claude-fable-opus-sonnet@2`
+# 0023. Default orchestration profile moves to `claude-fable-opus-sonnet@2`
 
 ## Context and problem statement
 
@@ -22,8 +22,10 @@ for implementation, unit-tests and documentation; Haiku 5.5 for evidence-mapping
 site uses `@2`: intake normalization, analysis, and compile's "absent means default" check.
 
 Both profile versions stay frozen and resolvable. A request can still select `@1` explicitly.
-Resolution stays deterministic code, as ADR-0015 clause 2 requires. This ADR amends only
-which version is the default.
+Resolution stays deterministic code, as ADR-0015 clause 2 requires. This ADR supersedes ADR-0015
+only on which profile version is the default; the rest of ADR-0015 (provider seams,
+deterministic resolution, fail-closed permission modes) stays in force, the same pattern as
+ADR-0021 over ADR-0020.
 
 ## Alternatives considered
 

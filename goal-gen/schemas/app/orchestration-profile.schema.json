@@ -19,7 +19,7 @@
     "id": {
       "type": "string",
       "pattern": "^[a-z0-9-]+@[0-9]+$",
-      "description": "e.g. claude-fable-opus-sonnet@2 — the current default (ADR-0022); claude-fable-opus-sonnet@1 is also supported."
+      "description": "e.g. claude-fable-opus-sonnet@2 — the current default (ADR-0023); claude-fable-opus-sonnet@1 is also supported."
     },
     "provider": {
       "type": "string",

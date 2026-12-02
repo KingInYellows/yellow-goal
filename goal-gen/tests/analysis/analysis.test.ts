@@ -49,7 +49,7 @@ describe('RecordedAnalysisProvider', () => {
 });
 
 describe('orchestration-defaults', () => {
-  it('resolves the exact documented default profile (@2, ADR-0022): lead fable-5-1; investigation opus/opus/haiku; implementation sonnet x3; verification opus/opus/haiku', () => {
+  it('resolves the exact documented default profile (@2, ADR-0023): lead fable-5-1; investigation opus/opus/haiku; implementation sonnet x3; verification opus/opus/haiku', () => {
     const profile = resolveDefaultOrchestrationProfile(FIXED_CLOCK);
     expect(profile.id).toBe(DEFAULT_ORCHESTRATION_PROFILE_ID);
     expect(profile.roleBindings.lead.modelId).toBe('claude-fable-5-1');

@@ -233,7 +233,7 @@ placeholder is a render failure, not a silently-blank substitution.
 | `{{ orchestration.fallbackMode }}` | `OrchestrationSpec.fallbackMode` (currently the single enum value `subagents`) | 06, MASTER_IMPLEMENTATION_PROMPT |
 
 The default orchestration profile this pack expects the compiler to resolve
-(`claude-fable-opus-sonnet@2`, absent a request-level override; ADR-0022) is: lead
+(`claude-fable-opus-sonnet@2`, absent a request-level override; ADR-0023) is: lead
 `claude-fable-5-1`; investigation wave `claude-opus-5-5` (architecture/contracts),
 `claude-opus-5-5` (security/operations), `claude-haiku-5-5` (repository/tests/evidence); 3x
 `claude-sonnet-5-5` implementation wave (code / tests+fixtures / docs+migration); verification
