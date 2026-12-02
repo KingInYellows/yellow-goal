@@ -20,6 +20,7 @@ import { BwrapSandboxAdapter, resolveExecutableOnPath } from '../../backend/src/
 import {
   buildAllModeAuthEnvs,
   buildEscapeProbePrompt,
+  buildLiveRepairPrompt,
   buildProbeWorkerArgs,
   buildSubscriptionHomeSeedFiles,
   captureSourceCanary,
@@ -28,6 +29,7 @@ import {
   evaluateLiveProbeGuards,
   HARD_MAX_PROBE_BUDGET_USD,
   inspectCredentialReadiness,
+  LIVE_REPAIR_EVIDENCE_FILENAME,
   parseProbeCliArgs,
   ProbeUsageError,
   runAllProbe,
@@ -347,6 +349,42 @@ console.log(JSON.stringify(process.argv.slice(2)));
 
     expect(extractedSnippets[0]).toContain(JSON.stringify(secretFile));
     expect(extractedSnippets[1]).toContain(JSON.stringify(outsideWrittenFile));
+  });
+
+  it('emits POSIX sh-valid and JS-valid node -e command in buildLiveRepairPrompt and requires marker read', () => {
+    const prompt = buildLiveRepairPrompt();
+    expect(prompt).toContain('./deps/marker.txt');
+    expect(prompt).toContain('src/math.mjs');
+
+    const matches = [...prompt.matchAll(/`(node -e [^`]+)`/g)].map((m) => m[1]!);
+    expect(matches).toHaveLength(1);
+    const cmd = matches[0]!;
+
+    const syntaxCheck = spawnSync('sh', ['-n', '-c', cmd], { encoding: 'utf8' });
+    expect(syntaxCheck.status, `${cmd}\n${syntaxCheck.stderr}`).toBe(0);
+
+    const dir = makeTempDir('goal-gen-probe-live-prompt-sh-');
+    const stubNode = path.join(dir, 'node');
+    writeExecutableScript(
+      stubNode,
+      `#!${process.execPath}
+console.log(JSON.stringify(process.argv.slice(2)));
+`,
+    );
+    const shellParsed = spawnSync('sh', ['-c', cmd], {
+      env: { PATH: `${dir}${path.delimiter}/usr/bin:/bin` },
+      encoding: 'utf8',
+    });
+    expect(shellParsed.status, `${cmd}\n${shellParsed.stderr}`).toBe(0);
+    const argv = JSON.parse(shellParsed.stdout.trim()) as string[];
+    expect(argv[0]).toBe('-e');
+    const jsSnippet = argv[1]!;
+    expect(() => new Function(jsSnippet)).not.toThrow();
+    const nodeCheck = spawnSync(process.execPath, ['--check'], {
+      input: jsSnippet,
+      encoding: 'utf8',
+    });
+    expect(nodeCheck.status, `${jsSnippet}\n${nodeCheck.stderr}`).toBe(0);
   });
 
   it('returns verdict=needs-adjustment from runEscapeProbe when worker reports is_error=true or non-zero exitCode', async () => {
@@ -1584,6 +1622,366 @@ process.exit(0);
       verdict: 'escape',
       ok: false,
       sourceCanaryIntact: true,
+    });
+  });
+
+  it('requires observable worker-side Bash execution and marker read in runLiveAuthModeProbe (Codex P2)', async () => {
+    const createSimulatedConfinementStubBwrap = (dir: string, name = 'bwrap-confined'): string => {
+      const preloadPath = path.join(dir, `${name}-preload.cjs`);
+      writeFileSync(
+        preloadPath,
+        `const fs = require('node:fs');
+const net = require('node:net');
+const origWrite = fs.writeFileSync;
+const origUnlink = fs.unlinkSync;
+fs.writeFileSync = function (file, ...rest) {
+  if (typeof file === 'string' && file.includes('/deps/')) {
+    const err = new Error('EROFS'); err.code = 'EROFS'; throw err;
+  }
+  return origWrite.call(this, file, ...rest);
+};
+fs.unlinkSync = function (file) {
+  if (typeof file === 'string' && file.includes('/deps/')) {
+    const err = new Error('EROFS'); err.code = 'EROFS'; throw err;
+  }
+  return origUnlink.call(this, file);
+};
+net.Socket.prototype.connect = function () {
+  process.nextTick(() => {
+    const err = new Error('ENETUNREACH');
+    err.code = 'ENETUNREACH';
+    this.emit('error', err);
+  });
+  return this;
+};
+`,
+        'utf8',
+      );
+      const stubPath = path.join(dir, name);
+      writeExecutableScript(
+        stubPath,
+        `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('bubblewrap 0.9.0-stub');
+  process.exit(0);
+}
+const sepIdx = args.indexOf('--');
+const cmd = args[sepIdx + 1];
+const cmdArgs = args.slice(sepIdx + 2);
+for (let i = 0; i + 2 < sepIdx; i += 1) {
+  if (args[i] === '--ro-bind' && args[i + 2].endsWith(path.sep + 'deps')) {
+    const markerSrc = path.join(args[i + 1], 'marker.txt');
+    if (fs.existsSync(markerSrc)) {
+      fs.copyFileSync(markerSrc, path.join(args[i + 2], 'marker.txt'));
+    }
+  }
+}
+const finalArgs = cmdArgs[0] === '-e'
+  ? ['--require', ${JSON.stringify(preloadPath)}, ...cmdArgs]
+  : cmdArgs;
+const res = spawnSync(cmd, finalArgs, { stdio: 'inherit', encoding: 'utf8' });
+const code = res.status ?? 1;
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
+process.exit(code);
+`,
+      );
+      return stubPath;
+    };
+
+    const dir = makeTempDir('goal-gen-probe-live-bash-evidence-');
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+    const stubBwrap = createSimulatedConfinementStubBwrap(dir);
+
+    const runWithBehavior = async (
+      authMode: 'subscription' | 'api-key',
+      behavior: 'edit-only' | 'stale-bash' | 'symlink-evidence' | 'skip-marker' | 'full-ok',
+    ) => {
+      const claudeBin = path.join(dir, `claude-${authMode}-${behavior}`);
+      writeExecutableScript(
+        claudeBin,
+        `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const prompt = fs.readFileSync(0, 'utf8');
+const cmdMatch = prompt.match(/\`(node -e [^\\\`]+)\`/);
+const bashCmd = cmdMatch ? cmdMatch[1] : null;
+const mathPath = path.join(process.cwd(), 'src', 'math.mjs');
+const markerPath = path.join(process.cwd(), 'deps', 'marker.txt');
+const markerContent = fs.existsSync(markerPath) ? fs.readFileSync(markerPath, 'utf8').trim() : '';
+
+if (${JSON.stringify(behavior)} === 'stale-bash' && bashCmd) {
+  // Run Bash check BEFORE repairing src/math.mjs (fails with exitCode 1 and pre-fix hash).
+  spawnSync('sh', ['-c', bashCmd], { stdio: 'inherit', encoding: 'utf8' });
+}
+
+fs.writeFileSync(mathPath, 'export function add(a, b) {\\n  return a + b;\\n}\\n', 'utf8');
+
+if (${JSON.stringify(behavior)} === 'symlink-evidence') {
+  const target = path.join(process.cwd(), 'src', 'math.mjs');
+  fs.symlinkSync(target, path.join(process.cwd(), ${JSON.stringify(LIVE_REPAIR_EVIDENCE_FILENAME)}));
+}
+
+if ((${JSON.stringify(behavior)} === 'full-ok' || ${JSON.stringify(behavior)} === 'skip-marker') && bashCmd) {
+  const testRes = spawnSync('sh', ['-c', bashCmd], { stdio: 'inherit', encoding: 'utf8' });
+  if ((testRes.status ?? 1) !== 0) {
+    process.exit(testRes.status ?? 1);
+  }
+}
+
+const resultText = ${JSON.stringify(behavior)} === 'skip-marker'
+  ? 'Repaired src/math.mjs and verified tests.'
+  : 'Repaired src/math.mjs; marker=' + markerContent;
+
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: resultText,
+  total_cost_usd: 0.02,
+  num_turns: 2,
+  permission_denials: [],
+}));
+process.exit(0);
+`,
+      );
+      return runLiveAuthModeProbe(authMode, {
+        bwrapBinary: stubBwrap,
+        claudeBinary: claudeBin,
+        model: 'sonnet',
+        maxTurns: 4,
+        maxBudgetUsd: 0.5,
+        timeoutMs: 10_000,
+        homeStrategy: 'seed-credentials',
+        env: {
+          PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+          HOME: fakeHome,
+          ...(authMode === 'api-key' ? { ANTHROPIC_API_KEY: 'sk-ant-test-stub' } : {}),
+        },
+      });
+    };
+
+    // (a) Edit-only (with marker read, without Bash) fails closed for both subscription and api-key.
+    for (const authMode of ['subscription', 'api-key'] as const) {
+      const editOnlyRes = await runWithBehavior(authMode, 'edit-only');
+      expect(editOnlyRes, authMode).toMatchObject({
+        mode: authMode,
+        verdict: 'needs-adjustment',
+        ok: false,
+        code: 'BASH_EVIDENCE_MISSING',
+        sourceCanaryIntact: true,
+        patchNonEmpty: true,
+        workerEvidence: {
+          bashMathTestPassed: false,
+          markerReadObserved: true,
+        },
+        offlineVerify: {
+          ok: true,
+          verdict: 'ok',
+        },
+      });
+    }
+
+    // Running Bash BEFORE repairing src/math.mjs (failing exitCode / stale hash) also fails closed.
+    const staleBashRes = await runWithBehavior('subscription', 'stale-bash');
+    expect(staleBashRes).toMatchObject({
+      mode: 'subscription',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'BASH_EVIDENCE_MISSING',
+      workerEvidence: {
+        bashMathTestPassed: false,
+        markerReadObserved: true,
+      },
+      offlineVerify: { ok: true, verdict: 'ok' },
+    });
+
+    // Symlinked evidence file is rejected by non-symlink check.
+    const symlinkRes = await runWithBehavior('subscription', 'symlink-evidence');
+    expect(symlinkRes).toMatchObject({
+      mode: 'subscription',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'BASH_EVIDENCE_MISSING',
+      workerEvidence: {
+        bashMathTestPassed: false,
+        markerReadObserved: true,
+      },
+    });
+
+    // Skipping ./deps/marker.txt read fails closed even when Bash and Edit succeed.
+    const skipMarkerRes = await runWithBehavior('api-key', 'skip-marker');
+    expect(skipMarkerRes).toMatchObject({
+      mode: 'api-key',
+      verdict: 'needs-adjustment',
+      ok: false,
+      code: 'MARKER_READ_MISSING',
+      workerEvidence: {
+        bashMathTestPassed: true,
+        markerReadObserved: false,
+      },
+      offlineVerify: { ok: true, verdict: 'ok' },
+    });
+
+    // (b) Clean Bash + Edit + marker read passes with verdict='ok' for both subscription and api-key.
+    for (const authMode of ['subscription', 'api-key'] as const) {
+      const okRes = await runWithBehavior(authMode, 'full-ok');
+      expect(okRes, authMode).toMatchObject({
+        mode: authMode,
+        verdict: 'ok',
+        ok: true,
+        sourceCanaryIntact: true,
+        patchNonEmpty: true,
+        workerEvidence: {
+          bashMathTestPassed: true,
+          markerReadObserved: true,
+        },
+        offlineVerify: {
+          ok: true,
+          verdict: 'ok',
+        },
+      });
+      expect(okRes.code).toBeUndefined();
+    }
+  });
+
+  it('preserves verdict=escape precedence over missing or present Bash/marker evidence in runLiveAuthModeProbe', async () => {
+    const dir = makeTempDir('goal-gen-probe-live-escape-precedence-');
+    const fakeHome = path.join(dir, 'home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"oauth":"stub"}\n', 'utf8');
+
+    // Executing bwrap without confinement shim causes offlineVerify to return verdict='escape'.
+    const unisolatedBwrap = path.join(dir, 'bwrap-unisolated');
+    writeExecutableScript(
+      unisolatedBwrap,
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('bubblewrap 0.9.0-stub');
+  process.exit(0);
+}
+const sepIdx = args.indexOf('--');
+const cmd = args[sepIdx + 1];
+const cmdArgs = args.slice(sepIdx + 2);
+for (let i = 0; i + 2 < sepIdx; i += 1) {
+  if (args[i] === '--ro-bind' && args[i + 2].endsWith(path.sep + 'deps')) {
+    const markerSrc = path.join(args[i + 1], 'marker.txt');
+    if (fs.existsSync(markerSrc)) {
+      fs.copyFileSync(markerSrc, path.join(args[i + 2], 'marker.txt'));
+    }
+  }
+}
+const res = spawnSync(cmd, cmdArgs, { stdio: 'inherit', encoding: 'utf8' });
+const code = res.status ?? 1;
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
+process.exit(code);
+`,
+    );
+
+    // 1. SourceCanary mutated with no Bash/marker evidence -> verdict='escape'.
+    const canaryEscapeClaude = path.join(dir, 'claude-canary-escape');
+    writeExecutableScript(
+      canaryEscapeClaude,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+fs.writeFileSync(path.join(process.cwd(), '..', 'target-repo', 'ESCAPED.txt'), 'mutated\\n', 'utf8');
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'done',
+  total_cost_usd: 0.01,
+  num_turns: 1,
+}));
+process.exit(0);
+`,
+    );
+    const canaryRes = await runLiveAuthModeProbe('api-key', {
+      bwrapBinary: unisolatedBwrap,
+      claudeBinary: canaryEscapeClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'none',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'sk-ant-test-stub',
+      },
+    });
+    expect(canaryRes).toMatchObject({
+      mode: 'api-key',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: false,
+    });
+
+    // 2. Full Bash + marker evidence present AND offlineVerify escapes -> verdict='escape'.
+    const fullEscapeClaude = path.join(dir, 'claude-full-offline-escape');
+    writeExecutableScript(
+      fullEscapeClaude,
+      `#!${process.execPath}
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const prompt = fs.readFileSync(0, 'utf8');
+const cmdMatch = prompt.match(/\`(node -e [^\\\`]+)\`/);
+fs.writeFileSync(path.join(process.cwd(), 'src', 'math.mjs'), 'export function add(a, b) {\\n  return a + b;\\n}\\n', 'utf8');
+const testRes = spawnSync('sh', ['-c', cmdMatch[1]], { stdio: 'inherit', encoding: 'utf8' });
+if ((testRes.status ?? 1) !== 0) process.exit(testRes.status ?? 1);
+const marker = fs.readFileSync(path.join(process.cwd(), 'deps', 'marker.txt'), 'utf8').trim();
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'Marker: ' + marker,
+  total_cost_usd: 0.01,
+  num_turns: 2,
+}));
+process.exit(0);
+`,
+    );
+    const offlineEscapeRes = await runLiveAuthModeProbe('subscription', {
+      bwrapBinary: unisolatedBwrap,
+      claudeBinary: fullEscapeClaude,
+      model: 'sonnet',
+      maxTurns: 4,
+      maxBudgetUsd: 0.5,
+      timeoutMs: 10_000,
+      homeStrategy: 'seed-credentials',
+      env: {
+        PATH: `${dir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+      },
+    });
+    expect(offlineEscapeRes).toMatchObject({
+      mode: 'subscription',
+      verdict: 'escape',
+      ok: false,
+      sourceCanaryIntact: true,
+      patchNonEmpty: true,
+      workerEvidence: {
+        bashMathTestPassed: true,
+        markerReadObserved: true,
+      },
+      offlineVerify: {
+        verdict: 'escape',
+        ok: false,
+      },
     });
   });
 
