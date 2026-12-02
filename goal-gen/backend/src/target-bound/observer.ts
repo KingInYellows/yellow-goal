@@ -780,9 +780,77 @@ export function buildTargetBoundRecorderFixture(input: {
   };
 }
 
+const NON_EXECUTABLE_SHELL_TOKENS = new Set([
+  '.',
+  '..',
+  ':',
+  '!',
+  '{',
+  '}',
+  '(',
+  ')',
+  ';',
+  '&',
+  '|',
+  '&&',
+  '||',
+  'if',
+  'then',
+  'elif',
+  'else',
+  'fi',
+  'for',
+  'while',
+  'until',
+  'do',
+  'done',
+  'case',
+  'esac',
+  'in',
+  'export',
+  'unset',
+  'readonly',
+  'local',
+  'set',
+  'shift',
+  'eval',
+  'exec',
+  'source',
+  'command',
+  'builtin',
+  'cd',
+  'exit',
+  'return',
+  'break',
+  'continue',
+  'trap',
+  'wait',
+  'times',
+  'umask',
+  'alias',
+  'unalias',
+]);
+
+function isSafeSentinelBinName(binName: string): boolean {
+  if (binName.length === 0) return false;
+  if (binName === '.' || binName === '..') return false;
+  if (binName.includes('/') || binName.includes('\\') || binName.includes('\0')) return false;
+  if (NON_EXECUTABLE_SHELL_TOKENS.has(binName)) return false;
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(binName)) return false;
+  if (/^[;&|()<>{}]/.test(binName)) return false;
+  return true;
+}
+
 function writeSafeSentinel(dir: string, name: string, marker: string): void {
+  if (!isSafeSentinelBinName(name)) {
+    throw new Error(`unsafe sentinel executable name: ${name}`);
+  }
+  const resolvedDir = path.resolve(dir);
+  const filePath = path.resolve(resolvedDir, name);
+  if (path.dirname(filePath) !== resolvedDir) {
+    throw new Error(`sentinel path escapes sentinel directory: ${name}`);
+  }
   const quotedMarker = `'${marker.replace(/'/g, `'\\''`)}'`;
-  const filePath = path.join(dir, name);
   writeFileSync(filePath, `#!/bin/sh\nprintf invoked > ${quotedMarker}\nexit 97\n`, {
     encoding: 'utf8',
     mode: 0o755,
@@ -810,7 +878,7 @@ export async function invokeTargetBoundRecorder(
       const command = (entry as { command?: unknown }).command;
       if (typeof command === 'string' && command.length > 0 && !command.includes('/') && !command.includes('\0')) {
         const binName = command.trim().split(/\s+/)[0] ?? '';
-        if (binName.length > 0 && !binName.includes('/') && binName !== 'git') {
+        if (isSafeSentinelBinName(binName) && binName !== 'git') {
           const marker = path.join(work, `cmd-${idx}-invoked`);
           commandMarkers.push(marker);
           writeSafeSentinel(sentinel, binName, marker);

@@ -21,9 +21,11 @@ import {
   type VerifierSandboxProfile,
 } from '../../backend/src/sandbox/types';
 import {
+  buildTargetBoundRecorderFixture,
   computeRoMountsProvenanceDigest,
   createDeterministicCandidateCommit,
   extractFilteredCandidatePatch,
+  invokeTargetBoundRecorder,
   materializeDetachedBaseCheckout,
   observeTargetBoundCheckout,
   verifyTargetBoundPatch,
@@ -1212,6 +1214,79 @@ describe('PR #155 Codex review regressions (roMounts masking, gitattributes raw-
     });
     expect(res.accepted).toBe(true);
     expect(res.outcomes[0]?.status).toBe('passed');
+  });
+
+  it('excludes dot commands and non-executable shell tokens from recorder sentinel creation (Codex P2)', async () => {
+    const candidateTree = runGit(targetRepo, ['rev-parse', `${baseSha}^{tree}`]);
+    const requiredChecks = [
+      { id: 'dot-builtin', command: '. env.sh; npm test', cwd: '.' },
+      { id: 'dotdot-token', command: '.. ignored', cwd: '.' },
+      { id: 'colon-builtin', command: ': ; npm test', cwd: '.' },
+      { id: 'env-prefix', command: 'FOO=bar npm test', cwd: '.' },
+      { id: 'source-builtin', command: 'source env.sh; npm test', cwd: '.' },
+      { id: 'export-builtin', command: 'export FOO=1; npm test', cwd: '.' },
+      { id: 'hidden-bin', command: '.hidden-tool --check', cwd: '.' },
+    ];
+    const fixture = buildTargetBoundRecorderFixture({
+      baseSha,
+      candidateCommit: baseSha,
+      candidateTree,
+      requiredChecks,
+      outcomes: requiredChecks.map((check) => ({
+        id: check.id,
+        command: check.command,
+        cwd: check.cwd,
+        status: 'passed' as const,
+        preCheckTree: candidateTree,
+        postCheckTree: candidateTree,
+        exitStatus: 0,
+      })),
+    });
+
+    const directRes = await invokeTargetBoundRecorder(fixture);
+    expect(directRes.exit).toBe(0);
+    expect(directRes.record?.status).toBe('passed');
+
+    const pathDir = path.join(tempDir, 'dot-bin');
+    await mkdir(pathDir, { recursive: true });
+    await writeFile(path.join(pathDir, 'env.sh'), 'FROM_ENV_SH=ok\n', 'utf8');
+
+    const pathSandbox = mockVerifierSandbox((profile, request) => {
+      for (const mount of profile.roMounts) {
+        if (mount.target) {
+          mkdirSync(mount.target, { recursive: true });
+        }
+      }
+      const res = spawnSync(request.command, [...request.args], {
+        cwd: request.cwd,
+        env: { ...process.env, PATH: `${pathDir}${path.delimiter}${process.env.PATH ?? ''}` },
+        encoding: 'utf8',
+        timeout: request.timeoutMs,
+      });
+      return {
+        exitCode: res.status ?? 1,
+        signal: res.signal ?? null,
+        stdout: res.stdout ?? '',
+        stderr: res.stderr ?? '',
+        killReason: 'none',
+      };
+    });
+
+    const verified = await verifyTargetBoundPatch({
+      targetRepository: targetRepo,
+      baseSha,
+      allowedPaths: ['src/**'],
+      requiredChecks: [{ id: 'dot-env-check', command: '. env.sh; test "$FROM_ENV_SH" = ok', cwd: '.' }],
+      roMounts: ['deps'],
+      candidatePatch,
+      sandbox: pathSandbox,
+      timeoutMs: 10_000,
+    });
+    expect(verified.accepted).toBe(true);
+    expect(verified.outcomes).toHaveLength(1);
+    expect(verified.outcomes[0]?.status).toBe('passed');
+    expect(verified.recorder?.exit).toBe(0);
+    expect(verified.recorder?.record?.status).toBe('passed');
   });
 });
 
