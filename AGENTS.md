@@ -21,8 +21,9 @@ claude-code` / `--executor agx-claude-code` from CI or an autonomous session
 ## Merge approval
 
 Run the following from a trusted checkout of the default branch immediately
-before merging with yellow-review 4.0.0 or newer enabled in the Claude Code
-plugin cache. The check combines the shared merge-readiness
+before merging. The script needs yellow-review 4.0.0+ enabled in the Claude Code
+plugin cache; it checks only that the plugin is installed and enabled, not its
+version. The check combines the shared merge-readiness
 report with this repository's human approval policy.
 
 ```sh

@@ -1,5 +1,7 @@
 # Executor De-Risk Spike — Findings
 
+> Historical: measurements used Haiku 4.5 (`claude-haiku-4-5-20251001`).
+
 **Captured:** 2026-06-25 · **Spike:** `tests/spikes/executor-spike.ts` ·
 **Plan:** `plans/executor-de-risk-spike.md` · **Status of run:** `OK` (exit 0,
 clean teardown, zero leaked worktrees/temp dirs).

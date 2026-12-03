@@ -14,7 +14,13 @@ const packageRoot = path.join(__dirname, '..', '..');
 const ENGINE_MODULES = readdirSync(path.join(packageRoot, 'backend/src/real-run'))
   .filter((file) => file.endsWith('.ts'))
   .map((file) => `backend/src/real-run/${file}`);
-const REAL_RUN_MODULES = ['backend/src/executors/real-run-executor.ts', 'backend/src/executors/real-run-guards.ts', ...ENGINE_MODULES];
+const REAL_RUN_MODULES = [
+  'backend/src/executors/real-run-executor.ts',
+  'backend/src/executors/agx-claude-code-executor.ts',
+  'backend/src/executors/claude-process.ts',
+  'backend/src/executors/real-run-guards.ts',
+  ...ENGINE_MODULES,
+];
 
 describe('real-run modules cannot reach the bypass permission mode (AGX-R11)', () => {
   it.each(REAL_RUN_MODULES.map((file) => [file]))('%s never names the bypass mode', (file) => {
@@ -22,10 +28,11 @@ describe('real-run modules cannot reach the bypass permission mode (AGX-R11)', (
     expect(source).not.toContain(BYPASS_MODE);
   });
 
-  it.each(REAL_RUN_MODULES.map((file) => [file]))('%s never imports the legacy real-run path', (file) => {
+  it.each(REAL_RUN_MODULES.map((file) => [file]))('%s never imports the legacy real-run path or ClaudeCodeExecutor', (file) => {
     const source = readFileSync(path.join(__dirname, '..', '..', file), 'utf8');
     expect(source).not.toMatch(/from ['"][./]*(cli\/)?run-command['"]/);
     expect(source).not.toMatch(/from ['"][./]*runner['"]/);
+    expect(source).not.toMatch(/(?:from|import\s*\()\s*['"](?:[^'"]*\/)?claude-code-executor['"]/);
   });
 
   it('the engine modules exist and never import the extractor, the orchestrator loop, run-command or the runner (AGX-R9/R10)', () => {

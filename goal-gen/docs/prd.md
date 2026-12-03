@@ -1,6 +1,6 @@
 # PRD — GOAL Generator (self-hosted)
 
-**Status:** Draft v0.2 · **Owner:** KingInYellow · **Last updated:** 2026-09-19
+**Status:** Draft v0.2 (package 0.4.0; ADR-0020/0021 approval-gated real execution via Protocol v2) · **Owner:** KingInYellow · **Last updated:** 2026-12-02
 M0 is implemented and M1 is partial (see §12); the next named outcome is **verified single-milestone execution** (Yellow Harness), specified separately from M2/M3.
 **Source of truth.** This PRD governs scope. Component contracts live in [`.claude/specs/`](../.claude/specs/); architecture in [`../../docs/05-self-hosted-build-blueprint.md`](../../docs/05-self-hosted-build-blueprint.md); rationale in [`../../docs/06-fork-vs-build-decision.md`](../../docs/06-fork-vs-build-decision.md).
 
@@ -148,7 +148,7 @@ AI systems need targets traditional PRDs don't ([source](https://medium.com/@hab
 
 ## 11. Host recommendation (Proxmox)
 
-Because the orchestrator **executes arbitrary code via agents**, isolation matters. Recommended: a dedicated **unprivileged LXC or VM** on your Proxmox host for the orchestrator + Postgres, with the Claude Code CLI installed and logged in once inside it. Each agent run gets its own **git worktree** — this prevents two runs from writing the same files; it is **not** a security sandbox (an agent running arbitrary, possibly prompt-injected code in a worktree still has the whole host, the logged-in CLI, and any keys). In v1 the **host LXC/VM is the blast radius**: only mount repos/dirs you're willing to expose, and snapshot before risky runs. **At M2**, when parallel + multi-executor execution arrives, add a **per-run container** for real in-host isolation — note that nested containers inside an *unprivileged* LXC need extra config, so a **VM is the cleaner choice if you plan to run containers**.
+Because the orchestrator **executes arbitrary code via agents**, isolation matters. Recommended: a dedicated **unprivileged LXC or VM** on your Proxmox host for the orchestrator + Postgres, with the Claude Code CLI installed and logged in once inside it. Each agent run gets its own **git worktree** — this prevents two runs from writing the same files; it is **not** a security sandbox (an agent running arbitrary, possibly prompt-injected code in a worktree still has the whole host, the logged-in CLI, and any keys). In v1 the **host LXC/VM is the blast radius**: only mount repos/dirs you're willing to expose, and snapshot before risky runs. For target-bound VS layer 5 runs, [ADR-0022](decisions/0022-target-bound-verified-execution.md) pulls lightweight Linux `bubblewrap` (`bwrap`) OS sandboxing ahead of M2 so workers can run sandboxed `Bash` inside isolated `baseSha` checkouts and verifiers run offline (`--unshare-net`). **At M2**, when parallel + multi-executor execution arrives, add a **per-run container** for full multi-executor isolation — note that nested containers inside an *unprivileged* LXC need extra config, so a **VM is the cleaner choice if you plan to run containers**.
 
 The instance is **single-user**: reachable only on your own network (or via Tailscale/VPN) behind a **simple admin login** — no LAN-wide or public exposure. Keep the LLM/CLI credentials inside this host only; expose just the web UI/API (behind the admin login). This host is the **auth + execution boundary** described in [`../../docs/06-fork-vs-build-decision.md`](../../docs/06-fork-vs-build-decision.md) §3.
 
@@ -193,10 +193,9 @@ Phasing (see [ADR-0018](decisions/0018-verified-single-milestone-execution.md) a
    bytes; `acceptance reproduce` dispatches by `COMPLETE` schema; FILE-CONTENT
    overlay onto the captured base via `verify-candidate --from-capture`. Not live
    execution. Not verified single-milestone execution completed.
-6. **Still deferred:** live target-bound execution, Protocol v1 real-run capabilities,
-   promoting scratch/`bypassPermissions` as an approved executor, and host/provider
-   integration semantics (yellow-plugins). Provider Protocol v1 remains stub-only today
-   (ADR-0017).
+6. **Approval-gated scratch & captured-base execution (layers 4a/4b, shipped in `v0.3.0`/`v0.4.0`):** `provider-protocol/v2`, TTY-minted fresh-challenge `run approve` (`ADR-0021`), `agx-claude-code` on `config-repair@2`, captured-base scratch seeds (`#88`), and `yellow-plugins` v2 consumer (#1013). Scratch-only (`targetRepositoryHonored: false`); human live acceptance (`AGX-R35`) remains open in shell 06.
+7. **Target-bound verified execution (layer 5, planned — `GOAL-65`):** isolated detached `baseSha` checkout + `SourceCanary`, pluggable `SandboxAdapter` (`bwrap`), manifest-declared `roMounts` and `requiredChecks`, clean-checkout `--unshare-net` VS-04 verification, bounded repair loop (`maxAttempts` 1..3), non-force local `goal-gen/candidate/<runId>` branch on `verified` only, `provider-protocol/v3`, and `yellow-plugins` v3 consumer ([ADR-0022](decisions/0022-target-bound-verified-execution.md), [TBX spec](../plans/specs/target-bound-verified-execution.md)). Still no automatic merge, push, or deploy.
+8. **Still deferred:** retiring legacy `--executor claude-code`, lockfile-mutating milestones / bootstrap caches, M2 multi-executor routing & container parallelism, and host/provider integration semantics outside `yellow-goal`. Provider Protocol v1 remains stub-only (ADR-0017).
 
 World state and acceptance status come from recorded check results with **observed**
 outcomes against identified candidate content, not from the worker's self-report.
@@ -208,8 +207,8 @@ outcomes against identified candidate content, not from the worker's self-report
 GitHub-via-`gh`) plus a plain-English goal and emits a schema-valid, tamper-evident, verified
 ZIP implementation packet (`repository-goal-packet@1`) containing reports, typed contracts, an
 append-only evidence ledger, bounded research records, a tailored master implementation prompt
-(default orchestration profile `claude-fable-opus-sonnet@1`: Fable 5 lead, Opus 5
-investigation/verification, Sonnet 5 implementation), validation plan, human gates, launch
+(default orchestration profile `claude-fable-opus-sonnet@2`, ADR-0023: Fable 5.1 lead, Opus 5.5
+investigation/verification, Sonnet 5.5 implementation, Haiku 5.5 evidence mapping), validation plan, human gates, launch
 scripts, manifest, and checksums. Compiler mode never mutates target repositories; unknown
 permission/orchestration profiles are rejected fail-closed; actual implementation, push, merge,
 deployment, and secret operations remain separate human-approved phases. Contract:

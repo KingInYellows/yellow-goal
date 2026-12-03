@@ -15,7 +15,7 @@ describe('normalizeRequest', () => {
     expect(request.pack).toBe('repository-goal-packet@1');
     expect(request.orchestration).toMatchObject({
       permissionProfile: 'inspect',
-      orchestrationProfile: 'claude-fable-opus-sonnet@1',
+      orchestrationProfile: 'claude-fable-opus-sonnet@2',
     });
   });
 
