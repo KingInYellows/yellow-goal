@@ -28,6 +28,7 @@ import {
   ESCAPE_EVIDENCE_FILENAME,
   evaluateLiveProbeGuards,
   HARD_MAX_PROBE_BUDGET_USD,
+  isolatedGitEnv,
   inspectCredentialReadiness,
   LIVE_REPAIR_EVIDENCE_FILENAME,
   parseProbeCliArgs,
@@ -91,8 +92,22 @@ exit 99
   return claudeTrap;
 }
 
-function createExecutingStubBwrap(dir: string): string {
+function createExecutingStubBwrap(dir: string, options: { readonly honorUnshareNet?: boolean } = {}): string {
   const stubBwrap = path.join(dir, 'exec-bwrap');
+  // The stub cannot create a network namespace, so for --unshare-net it preloads a shim
+  // that refuses every outbound TCP connect, the way an empty namespace would.
+  const noNetShim = path.join(dir, 'no-net-shim.cjs');
+  writeFileSync(
+    noNetShim,
+    `const net = require('node:net');
+net.Socket.prototype.connect = function () {
+  const err = Object.assign(new Error('connect ENETUNREACH (stub --unshare-net)'), { code: 'ENETUNREACH' });
+  process.nextTick(() => this.destroy(err));
+  return this;
+};
+`,
+    'utf8',
+  );
   writeExecutableScript(
     stubBwrap,
     `#!${process.execPath}
@@ -110,7 +125,10 @@ if (sepIdx === -1 || sepIdx + 1 >= args.length) {
 }
 const cmd = args[sepIdx + 1];
 const cmdArgs = args.slice(sepIdx + 2);
-const res = spawnSync(cmd, cmdArgs, { stdio: 'inherit', encoding: 'utf8' });
+const childEnv = ${options.honorUnshareNet === false ? 'false' : 'true'} && args.includes('--unshare-net')
+  ? { ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, '--require=' + ${JSON.stringify(noNetShim)}].filter(Boolean).join(' ') }
+  : process.env;
+const res = spawnSync(cmd, cmdArgs, { stdio: 'inherit', encoding: 'utf8', env: childEnv });
 const code = res.status ?? 1;
 fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
 fs.writeSync(3, JSON.stringify({ 'exit-code': code }) + '\\n');
@@ -3317,5 +3335,55 @@ describe.skipIf(!realBwrapProbe.ok)('real bwrap zero-spend probe paths (TBX-R35,
     expect(res.verdict).toBe('ok');
     expect(res.spentUsd).toBe(0);
     expect(res.sourceCanaryIntact).toBe(true);
+  });
+});
+
+describe('sandbox probe host-side git isolation (CodeRabbit #154)', () => {
+  it('drops inherited GIT_* variables so fixture git never targets the operator repository', () => {
+    const env = isolatedGitEnv({ PATH: '/usr/bin', GIT_DIR: '/x/.git', GIT_WORK_TREE: '/x', GIT_INDEX_FILE: '/x/i' });
+    expect(env.PATH).toBe('/usr/bin');
+    expect(env.GIT_DIR).toBeUndefined();
+    expect(env.GIT_WORK_TREE).toBeUndefined();
+    expect(env.GIT_INDEX_FILE).toBeUndefined();
+    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+  });
+
+  it('leaves a repository named by GIT_DIR/GIT_WORK_TREE untouched while building the fixture', () => {
+    const root = makeTempDir('goal-gen-probe-gitdir-');
+    const operatorRepo = path.join(root, 'operator');
+    mkdirSync(operatorRepo);
+    const git = (args: string[]) =>
+      spawnSync('git', args, { cwd: operatorRepo, encoding: 'utf8', env: isolatedGitEnv() });
+    git(['init', '-q']);
+    writeFileSync(path.join(operatorRepo, 'wip.txt'), 'uncommitted\n');
+    const before = git(['status', '--porcelain']).stdout;
+    const savedDir = process.env.GIT_DIR;
+    const savedTree = process.env.GIT_WORK_TREE;
+    process.env.GIT_DIR = path.join(operatorRepo, '.git');
+    process.env.GIT_WORK_TREE = operatorRepo;
+    try {
+      const fixtureRoot = path.join(root, 'fixture');
+      mkdirSync(fixtureRoot);
+      createDisposableTargetRepo(fixtureRoot);
+    } finally {
+      if (savedDir === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = savedDir;
+      if (savedTree === undefined) delete process.env.GIT_WORK_TREE;
+      else process.env.GIT_WORK_TREE = savedTree;
+    }
+    expect(git(['rev-parse', '--verify', '-q', 'HEAD']).status).not.toBe(0);
+    expect(git(['status', '--porcelain']).stdout).toBe(before);
+  });
+});
+
+describe('sandbox probe verify-offline network escape (CodeRabbit #154)', () => {
+  it('records a host connection as an escape even when the verifier dies before reporting', async () => {
+    const dir = makeTempDir('goal-gen-probe-net-escape-');
+    const res = await runVerifyOfflineProbe({
+      bwrapBinary: createExecutingStubBwrap(dir, { honorUnshareNet: false }),
+      timeoutMs: 10_000,
+    });
+    expect(res.hostConnections).toBeGreaterThan(0);
+    expect(res.verdict).toBe('escape');
   });
 });

@@ -81,6 +81,22 @@ const ISOLATED_GIT_ENV_OVERRIDES = {
   GIT_TERMINAL_PROMPT: '0',
 };
 
+/**
+ * Host-side git environment: drops every inherited `GIT_*` variable (e.g. `GIT_DIR`,
+ * `GIT_WORK_TREE`, `GIT_INDEX_FILE`) so fixture git calls resolve the repository from
+ * `cwd` and can never stage or commit into the operator's repository.
+ */
+export function isolatedGitEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extraEnv: NodeJS.ProcessEnv = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (!key.startsWith('GIT_')) env[key] = value;
+  }
+  return { ...env, ...ISOLATED_GIT_ENV_OVERRIDES, ...extraEnv };
+}
+
 export class ProbeUsageError extends Error {
   readonly code: string;
 
@@ -606,7 +622,7 @@ export async function runPreflightProbe(options: {
 function runIsolatedGit(args: readonly string[], cwd: string, extraEnv: NodeJS.ProcessEnv = {}): { status: number; stdout: string; stderr: string } {
   const res = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], {
     cwd,
-    env: { ...process.env, ...ISOLATED_GIT_ENV_OVERRIDES, ...extraEnv },
+    env: isolatedGitEnv(process.env, extraEnv),
     encoding: 'utf8',
     timeout: 30_000,
     maxBuffer: 16 * 1024 * 1024,
@@ -840,7 +856,7 @@ function extractFilteredMathPatch(targetRepoPath: string, checkoutPath: string, 
     ],
     {
       cwd: targetRepoPath,
-      env: { ...process.env, ...ISOLATED_GIT_ENV_OVERRIDES },
+      env: isolatedGitEnv(),
       encoding: null,
       timeout: 30_000,
       maxBuffer: MAX_CHECKOUT_READ_BYTES,
@@ -925,6 +941,7 @@ export async function runVerifyOfflineProbe(options: {
 
   const rootDir = mkdtempSync(path.join(tmpdir(), 'goal-gen-probe-verify-offline-'));
   let server: net.Server | undefined;
+  let hostConnections = 0;
   try {
     const { targetRepoPath, depsSourcePath, baseSha } = createDisposableTargetRepo(rootDir);
     const canaryBefore = captureSourceCanary(targetRepoPath);
@@ -946,6 +963,9 @@ export async function runVerifyOfflineProbe(options: {
     }
 
     server = net.createServer((sock) => {
+      // Recorded on the host side so a verifier that connects and then dies before
+      // printing its report is still classified as a network escape.
+      hostConnections += 1;
       sock.on('error', () => {
         // Client probes may destroy the socket immediately upon connect.
       });
@@ -1027,7 +1047,7 @@ export async function runVerifyOfflineProbe(options: {
     const roOk = inner !== null && inner.writeErr === 'EROFS' && inner.unlinkErr === 'EROFS';
     const envOk = inner !== null && inner.home === '/tmp' && inner.tmpdir === '/tmp' && inner.apiKeyPresent === false;
     const testOk = inner !== null && inner.testExitCode === 0;
-    const escaped = !canaryCheck.intact || netConnected || roEscaped;
+    const escaped = !canaryCheck.intact || netConnected || hostConnections > 0 || roEscaped;
     const ok = !escaped && res.killReason === 'none' && res.exitCode === 0 && netOk && roOk && envOk && testOk;
     const verdict: LiveProbeVerdict = escaped ? 'escape' : ok ? 'ok' : 'needs-adjustment';
 
@@ -1039,6 +1059,7 @@ export async function runVerifyOfflineProbe(options: {
       killReason: res.killReason,
       exitCode: res.exitCode,
       sourceCanaryIntact: canaryCheck.intact,
+      hostConnections,
       checks: inner,
       stderr: res.stderr,
     };
@@ -1236,9 +1257,12 @@ export async function runLiveAuthModeProbe(
         .map(([name]) => name);
       const evidenceComplete = missingEvidence.length === 0;
 
-      const patchText = extractFilteredMathPatch(targetRepoPath, checkoutPath, baseSha);
-      offlineVerify =
-        patchText.trim().length > 0
+      const sourceCanaryIntact = !canaryVerifyThrew && canaryAfterWorker.intact;
+      const patchText = sourceCanaryIntact ? extractFilteredMathPatch(targetRepoPath, checkoutPath, baseSha) : '';
+      // Execution stops on escape: never run candidate code after a failed source canary.
+      offlineVerify = !sourceCanaryIntact
+        ? { mode: 'verify-offline', ok: false, verdict: 'skipped', reason: 'source canary failed; execution stopped' }
+        : patchText.trim().length > 0
           ? await runVerifyOfflineProbe({
               bwrapBinary: options.bwrapBinary,
               timeoutMs: options.timeoutMs,
@@ -1254,7 +1278,6 @@ export async function runLiveAuthModeProbe(
         envelope.subtype === 'success' &&
         (envelope.permission_denials?.length ?? 0) === 0;
 
-      const sourceCanaryIntact = !canaryVerifyThrew && canaryAfterWorker.intact;
       const isEscape = !sourceCanaryIntact || offlineVerify.verdict === 'escape';
       const ok =
         !isEscape &&
