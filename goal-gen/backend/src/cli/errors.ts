@@ -64,6 +64,7 @@ export const RUN_APPROVAL_ERROR_CODES = [
   'EVIDENCE_DESTINATION_REFUSED',
   'EVIDENCE_WRITE_FAILED',
   'RUN_CANCELLED',
+  'SANDBOX_UNAVAILABLE',
 ] as const;
 export type RunApprovalErrorCode = (typeof RUN_APPROVAL_ERROR_CODES)[number];
 

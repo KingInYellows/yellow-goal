@@ -82,6 +82,32 @@ jobs:
           package-manager-cache: false
       - run: npm ci
       - run: npm run typecheck
+      - name: Install bubblewrap for sandbox confinement tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          bwrap --version
+          run_bwrap_smoke() {
+            bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-net --new-session --die-with-parent -- "$(command -v true)"
+          }
+          if ! run_bwrap_smoke; then
+            if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+              if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+                sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
+              elif [ ! -f /etc/apparmor.d/bwrap ]; then
+                sudo tee /etc/apparmor.d/bwrap >/dev/null <<'APPARMOR'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          APPARMOR
+              fi
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            fi
+            run_bwrap_smoke
+          fi
       - run: npm test
       - run: npm run eval
 
