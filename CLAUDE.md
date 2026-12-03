@@ -34,8 +34,11 @@ What sits at this root and why:
 - `HANDOFF-PROMPT.md` — superseded; provenance only.
 
 Never run a real-spend command from CI or an autonomous session: `npm run
-runner`, `npm run cli -- run approve`, or `run --executor claude-code` /
-`--executor agx-claude-code`. They invoke a real coding agent with real spend.
+runner`, `npm run cli -- run approve`, `run --executor claude-code` /
+`--executor agx-claude-code`, or the live modes of `goal-gen/tests/spikes/sandbox-probe.ts`
+(`subscription`, `api-key`, `escape`, `all`, or anything with `--confirm-live-probe`). They invoke
+a real coding agent with real spend; the probe's `--preflight-only`, `preflight`, `verify-offline` and
+`--help` invocations are zero-spend.
 The only permitted test execution shorthand is
 `npm run cli -- run <request> --executor stub`. `.claude/settings.json`
 enforces this with deny rules and a PreToolUse guard

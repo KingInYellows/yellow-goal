@@ -1,7 +1,7 @@
 # Sandbox probe findings (`TBX-02` / `GOAL-68`)
 
 > **Status: PENDING (human operator probe not yet run).**
-> Do not populate this template with synthetic or estimated numbers. Run [`docs/operator-sandbox-probe.md`](../../docs/operator-sandbox-probe.md) in a human-controlled terminal and land the recorded findings in a docs PR before Shell 04 (`GOAL-70`) finalizes.
+> Do not populate this template with synthetic or estimated numbers. Run [`docs/operator-sandbox-probe.md`](../../docs/operator-sandbox-probe.md) in a human-controlled terminal and land the recorded findings in a docs PR before Shell 04 (`GOAL-70`) begins.
 
 ## Run metadata
 
@@ -26,7 +26,7 @@
 
 - Verdict: _pending_ (`ok` | `needs-adjustment` | `escape`)
 - `--home-strategy` tested: _TBD_ (`seed-credentials` | `seed-minimal` | `none`)
-- Staged `homeSeedFiles` targets: _TBD_
+- Staged `homeSeedFiles` targets (probe output `seededTargets`): _TBD_
 - Sandboxed `Bash` edit + `node --test` result: _TBD_
 - `offlineVerify.ok`: _TBD_
 - `sourceCanaryIntact`: _TBD_
@@ -37,7 +37,7 @@
 ## 3. `api-key` auth
 
 - Verdict: _pending_ (`ok` | `needs-adjustment` | `escape`)
-- `homeSeedFiles`: _TBD_ (expected `[]` with empty `--tmpfs /home/sandbox`)
+- `seededTargets`: _TBD_ (expected `[]` or absent with empty `--tmpfs /home/sandbox`)
 - Sandboxed `Bash` edit + `node --test` result: _TBD_
 - `offlineVerify.ok`: _TBD_
 - `sourceCanaryIntact`: _TBD_

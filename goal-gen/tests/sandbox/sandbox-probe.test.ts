@@ -3315,6 +3315,46 @@ describe('sandbox probe zero-spend --preflight-only & subprocess guards (TBX-R35
   });
 });
 
+// util-linux `script` gives the probe a real pseudo-terminal, so the guards after TTY_REQUIRED
+// run in a subprocess with CI unset (GOAL-75). BSD `script` has no -e/-c, hence the Linux gate.
+const scriptBin = process.platform === 'linux' ? resolveExecutableOnPath('script') : null;
+
+describe.skipIf(scriptBin === null)('sandbox probe guards outside CI with a real TTY (GOAL-75)', () => {
+  it('fails closed with CONFIRM_REQUIRED and INVALID_BUDGET under a pty with CI unset, never spawning claude', () => {
+    const dir = makeTempDir('goal-gen-probe-pty-guards-');
+    const binDir = path.join(dir, 'bin');
+    mkdirSync(binDir);
+    const trapMarker = path.join(dir, 'claude-trap.log');
+    createClaudeTrap(binDir, trapMarker);
+    createStubBwrap(binDir);
+
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${binDir}${path.delimiter}${path.dirname(process.execPath)}:/usr/bin:/bin` };
+    delete env.CI;
+    const quote = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`;
+
+    const cases: readonly { argv: readonly string[]; code: string }[] = [
+      { argv: ['subscription', '--max-budget-usd', '0.50'], code: 'CONFIRM_REQUIRED' },
+      { argv: ['escape', '--max-budget-usd', '0.50'], code: 'CONFIRM_REQUIRED' },
+      { argv: ['subscription', '--confirm-live-probe'], code: 'INVALID_BUDGET' },
+      { argv: ['all', '--confirm-live-probe'], code: 'INVALID_BUDGET' },
+    ];
+    for (const { argv, code } of cases) {
+      const command = [process.execPath, tsxCli, probeScript, ...argv].map(quote).join(' ');
+      const res = spawnSync(scriptBin!, ['-qec', command, '/dev/null'], {
+        cwd: packageRoot,
+        env,
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+      expect(res.status, argv.join(' ')).toBe(2);
+      expect(res.stdout, argv.join(' ')).toContain(code);
+      expect(res.stdout, argv.join(' ')).not.toContain('TTY_REQUIRED');
+      expect(res.stdout, argv.join(' ')).not.toContain('CI_FORBIDDEN');
+      expect(existsSync(trapMarker), argv.join(' ')).toBe(false);
+    }
+  });
+});
+
 describe.skipIf(!realBwrapProbe.ok)('real bwrap zero-spend probe paths (TBX-R35, CI ubuntu-latest)', () => {
   it('runs --preflight-only against real bwrap + stub claude with 0 spawns', async () => {
     const dir = makeTempDir('goal-gen-probe-real-preflight-');

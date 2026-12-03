@@ -251,6 +251,84 @@ process.exit(1);
   });
 });
 
+describe('BwrapSandboxAdapter SIGKILL escalation after bwrap exit (GOAL-75)', () => {
+  it('does not signal the reaped bwrap PID or its group id when the hard kill fires after bwrap exits', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-reaped-');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(checkout);
+    const pidFile = path.join(dir, 'bwrap.pid');
+    const holderPidFile = path.join(dir, 'holder.pid');
+
+    // The stub bwrap reports itself as inner PID 1, leaves a holder that keeps stdout open (so
+    // 'close' waits for the pipe timer), and exits about 700 ms before the SIGKILL grace ends.
+    const holder = `require('fs').writeFileSync(${JSON.stringify(holderPidFile)}, String(process.pid)); process.on('SIGTERM', () => {}); setTimeout(() => {}, 8000);`;
+    // `/bin/sh -c 'setsid … &'` backgrounds the holder in its own session and exits at once, so the
+    // holder leaves bwrap's process group and is reparented within milliseconds, before the
+    // descendant tracker's next snapshot can claim it. Nothing else then kills it and releases
+    // the pipes early.
+    const shQuote = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`;
+    const launchHolder = `setsid ${shQuote(process.execPath)} -e ${shQuote(holder)} &`;
+    const stubBwrap = path.join(dir, 'stub-bwrap.mjs');
+    writeExecutableScript(
+      stubBwrap,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('bubblewrap 0.9.0'); process.exit(0); }
+const sep = args.indexOf('--');
+const cmd = args[sep + 1];
+const cmdArgs = args.slice(sep + 2);
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+if (cmd === ${JSON.stringify(process.execPath)} && cmdArgs[0] === '-e' && cmdArgs[1] === 'process.exit(0)') {
+  fs.writeSync(3, JSON.stringify({ 'exit-code': 0 }) + '\\n');
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+spawn('/bin/sh', ['-c', ${JSON.stringify(launchHolder)}], { stdio: ['ignore', 'inherit', 'inherit'] });
+process.on('SIGTERM', () => {});
+setTimeout(() => process.exit(0), 300);
+`,
+    );
+
+    const adapter = new BwrapSandboxAdapter({ bwrapBinary: stubBwrap, sigkillGraceMs: 1_000, groupGoneTimeoutMs: 2_500 });
+    const kills: Array<{ pid: number; signal: unknown; at: number }> = [];
+    const realKill = process.kill.bind(process);
+    process.kill = ((pid: number, signal?: string | number) => {
+      kills.push({ pid, signal, at: Date.now() });
+      return realKill(pid, signal);
+    }) as typeof process.kill;
+    const started = Date.now();
+    let elapsed = 0;
+    try {
+      const res = await adapter.runVerifier(
+        { checkoutPath: checkout, roMounts: [] },
+        { command: 'hang', args: [], cwd: checkout, timeoutMs: 100 },
+      );
+      elapsed = Date.now() - started;
+      expect(res.killReason).toBe('timeout');
+    } finally {
+      process.kill = realKill;
+      if (existsSync(holderPidFile)) {
+        try {
+          realKill(Number(readFileSync(holderPidFile, 'utf8')), 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+
+    // The run outlived timeout + grace, so the hard kill fired while bwrap was already reaped.
+    expect(elapsed).toBeGreaterThanOrEqual(100 + 1_000);
+    const bwrapPid = Number(readFileSync(pidFile, 'utf8'));
+    // The exit-time cleanup may probe the group with signal 0; the escalation must not SIGKILL it.
+    const sigkillsAtBwrap = kills.filter(
+      (k) => (k.pid === bwrapPid || k.pid === -bwrapPid) && k.signal === 'SIGKILL',
+    );
+    expect(sigkillsAtBwrap).toEqual([]);
+  });
+});
+
 describe('BwrapSandboxAdapter mount ordering, path validation & stripped env (TBX-R2, TBX-R4, TBX-R6)', () => {
   it('mounts --bind checkout BEFORE sorted shallow-to-deep --ro-bind roMounts and sets namespaces', () => {
     const dir = makeTempDir('goal-gen-bwrap-args-');

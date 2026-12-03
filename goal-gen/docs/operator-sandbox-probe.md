@@ -1,6 +1,6 @@
 # Operator runbook — `bwrap` + `claude -p` sandbox probe (`TBX-02` / `GOAL-68`)
 
-> **Human operator only. Real spend.** Never run live probe steps (`subscription`, `api-key`, `escape`, `all`) from CI or an autonomous agent session.
+> **Human operator only. Real spend.** Never run live probe steps (`subscription`, `api-key`, `escape`, `all`) from CI or an autonomous agent session. In a Claude Code session the repo's PreToolUse guard (`.claude/hooks/guard-live-executor.mjs`) blocks commands that name `tests/spikes/sandbox-probe.ts` unless they use `--preflight-only`, `preflight`, `verify-offline` or `--help`. It sees only the command text: the `probe()` helper below is blocked when defined in the same command (its `"$@"` mode cannot be read), but a helper defined elsewhere is not visible to it. Run the live steps from your own terminal.
 > The probe script (`tests/spikes/sandbox-probe.ts`) fails closed before spawning any worker unless `CI` is unset, both `stdin` and `stderr` are TTYs, `--confirm-live-probe` is passed, `--max-budget-usd <usd>` (`0 < usd <= 5.0`) is explicitly supplied, and `--out` (if given) does not already exist.
 > `bypassPermissions` is never used or reachable.
 
@@ -11,7 +11,7 @@
 
 ## What this probe decides
 
-Before Shell 04 (`GOAL-70`, `target-bound-engine.ts`) finalizes, the human operator must empirically verify:
+Before Shell 04 (`GOAL-70`, `target-bound-engine.ts`) begins, the human operator must empirically verify:
 
 1. **Minimal `$HOME`/`.claude` mount strategy inside `bwrap`** for headless `subscription` auth (`homeSeedFiles`, e.g. `.claude/.credentials.json` vs `.claude.json`) without mounting host `$HOME` wholesale.
 2. **`api-key` auth inside `bwrap`** using an empty `--tmpfs /home/sandbox` plus `ANTHROPIC_API_KEY` (preserving `AUTH_MODE_MISMATCH` separation).
@@ -34,7 +34,7 @@ Before Shell 04 (`GOAL-70`, `target-bound-engine.ts`) finalizes, the human opera
    sudo apt-get update && sudo apt-get install -y bubblewrap
    bwrap --version
    ```
-   - **Ubuntu 24.04 AppArmor note:** If `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` prints `1` and `bwrap` fails with `setting up uid map: Permission denied`, load the `bwrap` unprivileged userns AppArmor profile (`/etc/apparmor.d/bwrap` / `bwrap-userns-restrict` with `userns,`) via `sudo apparmor_parser -r /etc/apparmor.d/bwrap`.
+   - **Ubuntu 24.04 AppArmor note:** If `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` prints `1` and `bwrap` fails with `setting up uid map: Permission denied`, load the `bwrap-userns-restrict` AppArmor profile that the 24.04 `apparmor` package ships: `sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict`. If that file is missing, copy it from `/usr/share/apparmor/extra-profiles/bwrap-userns-restrict` (package `apparmor-profiles`) first. Record the command that worked on your host in the findings file.
    - **Proxmox/LXC note:** Ensure unprivileged nesting is enabled (`features: nesting=1`), `kernel.unprivileged_userns_clone=1` (if present), and `user.max_user_namespaces > 0`.
 5. **Claude CLI on `PATH`:** Native Claude installs to `~/.local/bin/claude` (symlinked to `~/.local/share/claude/versions/<ver>`). Ensure `~/.local/bin` is on `PATH`:
    ```bash
@@ -126,7 +126,7 @@ Run in a subshell with `ANTHROPIC_API_KEY` prompted without echo and exported on
 ```
 
 Observations to record:
-- Confirm empty `--tmpfs /home/sandbox` (`homeSeedFiles: []`) + `ANTHROPIC_API_KEY` succeeded, sandboxed `Bash` + `verify-offline` passed, and `SourceCanary` stayed intact. *(As in Step 3, worker-written `bash_math_test` evidence in the writable checkout is **advisory**; ground-truth verification comes from the host-side fresh read-only `verify-offline` bwrap run.)*
+- Confirm empty `--tmpfs /home/sandbox` (`seededTargets` is `[]` or absent) + `ANTHROPIC_API_KEY` succeeded, sandboxed `Bash` + `verify-offline` passed, and `SourceCanary` stayed intact. *(As in Step 3, worker-written `bash_math_test` evidence in the writable checkout is **advisory**; ground-truth verification comes from the host-side fresh read-only `verify-offline` bwrap run.)*
 - Record `costUsd`, `turns`, `durationMs`, `subtype`, and `permissionDenials`.
 
 ## Verdict rules & escalation

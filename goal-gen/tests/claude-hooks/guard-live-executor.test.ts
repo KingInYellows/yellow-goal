@@ -99,6 +99,23 @@ const BLOCKED = [
   'bash -o pipefail -c "npm run runner"',
   'bash -euo pipefail -c "npm run runner"',
   "bash +O extglob -c 'npm run runner'",
+  // GOAL-75: the sandbox probe's live modes (real claude -p spend).
+  'node node_modules/tsx/dist/cli.mjs tests/spikes/sandbox-probe.ts subscription --confirm-live-probe --max-budget-usd 5',
+  'npx tsx tests/spikes/sandbox-probe.ts api-key',
+  'npx tsx tests/spikes/sandbox-probe.ts escape',
+  'npx tsx tests/spikes/sandbox-probe.ts all --max-budget-usd 1',
+  'npx tsx tests/spikes/sandbox-probe.ts --mode subscription',
+  'npx tsx tests/spikes/sandbox-probe.ts --mode=all',
+  'npx tsx tests/spikes/sandbox-probe.ts --out preflight escape',
+  'npx tsx tests/spikes/sandbox-probe.ts verify-offline --confirm-live-probe',
+  'npx tsx tests/spikes/sandbox-probe.ts',
+  'tsx ./tests/spikes/sandbox-probe.ts subscription',
+  'cd goal-gen && node node_modules/tsx/dist/cli.mjs tests/spikes/sandbox-probe.ts all',
+  'bash -c "npx tsx tests/spikes/sandbox-probe.ts escape"',
+  'timeout 900 npx tsx goal-gen/tests/spikes/sandbox-probe.ts subscription',
+  "bash -c \"bash -c 'x --confirm-live-probe'\"",
+  "sh -c \"sh -c 'npx tsx tests/spikes/sandbox-probe.ts subscription'\"",
+  'probe() { node node_modules/tsx/dist/cli.mjs tests/spikes/sandbox-probe.ts "$@"; }; probe subscription',
 ];
 
 const ALLOWED = [
@@ -127,6 +144,13 @@ const ALLOWED = [
   'cat <<\\EOF\n$(npm run runner)\nEOF',
   'npm run "run\\ner"',
   'bash -o pipefail scripts/install-smoke.sh',
+  'npx tsx tests/spikes/sandbox-probe.ts --preflight-only',
+  'node node_modules/tsx/dist/cli.mjs tests/spikes/sandbox-probe.ts preflight --out out.json',
+  'npx tsx tests/spikes/sandbox-probe.ts --mode verify-offline',
+  'npx tsx tests/spikes/sandbox-probe.ts verify-offline --timeout-ms 5000',
+  'npx tsx tests/spikes/sandbox-probe.ts --help',
+  'npx vitest run tests/sandbox/sandbox-probe.test.ts',
+  'grep -n confirm-live-probe tests/spikes/sandbox-probe.ts',
 ];
 
 const ZERO_SPEND = [
@@ -153,6 +177,12 @@ describe('guard-live-executor', () => {
     const r = guard('npm run runner');
     expect(r.status).toBe(2);
     expect(r.stderr).toBe(BLOCKED_STDERR);
+  });
+
+  it('names the sandbox probe when it blocks a live probe mode', () => {
+    const r = guard('npx tsx tests/spikes/sandbox-probe.ts subscription --confirm-live-probe --max-budget-usd 1');
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('sandbox probe live modes');
   });
 
   it('lets malformed hook input through', () => {

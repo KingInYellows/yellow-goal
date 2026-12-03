@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // PreToolUse guard: blocks the real-spend entry points that CLAUDE.md reserves
-// for a human operator (npm run runner, run approve, and the claude-code /
-// agx-claude-code executors). Exit 2 blocks the call and shows stderr to Claude.
+// for a human operator (npm run runner, run approve, the claude-code /
+// agx-claude-code executors, and the live modes of the TBX-02 sandbox probe
+// tests/spikes/sandbox-probe.ts). Exit 2 blocks the call and shows stderr to Claude.
 //
-// One quote-aware scan, then those four predicates. The scan does not read
+// One quote-aware scan, then those five predicates. The scan does not read
 // files, decode ANSI-C quotes, or expand braces.
 //
 // Scope: this is a guardrail against accidental real-spend runs, not a sandbox.
@@ -22,11 +23,22 @@ const TAKES = new Set(['--prefix', '-w', '--workspace', '--filter', '--cwd', '-C
 const EXECUTOR_EQ = '--executor=';
 const RUNNER_SUFFIX = 'backend/src/runner.ts';
 const RUN = /^(run(-s(c(r(i(pt?)?)?)?)?)?|rum|urn)$/;
+const PROBE_SUFFIX = 'sandbox-probe.ts';
+const PROBE_CONFIRM = '--confirm-live-probe';
+// Zero-spend probe modes. Anything else (subscription, api-key, escape, all, or a
+// mode the guard cannot read) is treated as live.
+const PROBE_ZERO_SPEND = new Set(['preflight', 'verify-offline']);
+// Probe options that take the next word as their value.
+const PROBE_TAKES = new Set([
+  '--mode', '--max-budget-usd', '--max-turns', '--timeout-ms', '--model',
+  '--claude-bin', '--bwrap-bin', '--home-strategy', '--auth-mode', '--out',
+]);
 
 const RUNNER = 'the M1 runner (npm run runner) can invoke real claude -p';
 const APPROVE = 'run approve mints a real-run approval and is human-only';
 const EXECUTOR = 'the claude-code and agx-claude-code executors are real spend';
 const RUNNER_TS = 'the M1 runner (backend/src/runner.ts) can invoke real claude -p';
+const PROBE = 'the sandbox probe live modes (tests/spikes/sandbox-probe.ts) run real claude -p';
 const UNENTERED = 'a forbidden literal sits in text the guard did not enter';
 
 function base(word) {
@@ -48,6 +60,7 @@ function forbiddenIn(text) {
     if (word === 'runner' || word === 'approve' || REAL_EXECUTORS.has(word)) return UNENTERED;
     if (word.startsWith(EXECUTOR_EQ) && REAL_EXECUTORS.has(word.slice(EXECUTOR_EQ.length))) return UNENTERED;
     if (word.endsWith(RUNNER_SUFFIX)) return UNENTERED;
+    if (word === PROBE_CONFIRM || word.endsWith(PROBE_SUFFIX)) return UNENTERED;
   }
   return null;
 }
@@ -223,6 +236,38 @@ function runnerSource(args) {
   return args.some((word) => word.endsWith(RUNNER_SUFFIX));
 }
 
+// Allow only the probe's zero-spend modes (--preflight-only, preflight,
+// verify-offline) and --help; block everything else, including any
+// --confirm-live-probe.
+function probeIsLive(args) {
+  const at = args.findIndex((word) => word.endsWith(PROBE_SUFFIX));
+  if (at < 0) return false;
+  const rest = args.slice(at + 1);
+  if (rest.includes(PROBE_CONFIRM)) return true;
+  if (rest.includes('--help') || rest.includes('-h')) return false;
+  let mode = null;
+  for (let i = 0; i < rest.length; i++) {
+    const word = rest[i];
+    if (word === '--preflight-only') return false;
+    if (word === '--mode') {
+      mode = rest[i + 1] ?? null;
+      i++;
+      continue;
+    }
+    if (word.startsWith('--mode=')) {
+      mode = word.slice('--mode='.length);
+      continue;
+    }
+    if (PROBE_TAKES.has(word)) {
+      i++;
+      continue;
+    }
+    if (word.startsWith('-')) continue;
+    if (mode === null) mode = word;
+  }
+  return !PROBE_ZERO_SPEND.has(mode);
+}
+
 function nestedLauncher(words) {
   let started = false;
   for (let i = 1; i < words.length; i++) {
@@ -245,6 +290,7 @@ function launcherReason(words) {
   const name = base(words[0]);
   const args = words.slice(1);
   if (runnerSource(args)) return RUNNER_TS;
+  if (probeIsLive(args)) return PROBE;
   if (badExecutor(args)) return EXECUTOR;
   if (approveLater(args)) return APPROVE;
   if (scriptIsRunner(args, false)) return RUNNER;

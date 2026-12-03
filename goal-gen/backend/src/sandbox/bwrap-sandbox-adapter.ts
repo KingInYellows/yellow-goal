@@ -1328,6 +1328,12 @@ function spawnBwrapProcess(
     let snapshotTimer: ReturnType<typeof setInterval> | undefined;
     let pipesHeld = false;
     let settled = false;
+    // Set once Node has reaped bwrap. After that its PID can be reused, so the
+    // SIGKILL escalation must not signal it (or a group with its id) blindly.
+    let bwrapReaped = false;
+    child.once('exit', () => {
+      bwrapReaped = true;
+    });
 
     const liveEntry: LiveSandboxEntry | undefined =
       bwrapPid > 0
@@ -1377,7 +1383,9 @@ function spawnBwrapProcess(
         // SIGKILL to PID 1 of --unshare-pid triggers kernel zap_pid_ns_processes across all descendants.
         safeKillVerifiedPid(jsonStatus.childPid, jsonStatus.childPidStart, 'SIGKILL');
       }
-      if (bwrapPid > 0) {
+      if (bwrapPid > 0 && !bwrapReaped) {
+        // Before the exit event bwrap is unreaped, so its PID and process-group id still
+        // belong to it. After it, only the start-time-verified tracker sweep below is safe.
         safeKillGroup(bwrapPid, 'SIGKILL');
         safeKillPid(bwrapPid, 'SIGKILL');
       }
