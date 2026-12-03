@@ -1,6 +1,6 @@
 # Sandbox probe findings (`TBX-02` / `GOAL-68`)
 
-> **Status: PARTIAL (2026-12-03).** The human operator ran [`docs/operator-sandbox-probe.md`](../../docs/operator-sandbox-probe.md) in their own terminal. Preflight, `verify-offline`, `subscription` and `escape` all returned `ok`. The `api-key` step (§3) has not been run yet. GOAL-68's acceptance criteria require both auth modes, so Shell 04 (`GOAL-70`) stays blocked until `api-key` returns `ok` and §3 is filled in.
+> **Status: RECORDED (2026-12-03).** The human operator ran [`docs/operator-sandbox-probe.md`](../../docs/operator-sandbox-probe.md) in their own terminal. Preflight, `verify-offline`, `subscription`, `api-key` and `escape` all returned `ok`. Overall verdict: **`ok`**. Shell 04 (`GOAL-70`) is unblocked.
 
 ## Run metadata
 
@@ -10,9 +10,9 @@
 - `bwrap --version`: `bubblewrap 0.9.0` (`/usr/bin/bwrap`)
 - `claude --version`: `2.1.335` (native install, `~/.local/bin/claude`)
 - Node: `v22.23.5` (nvm)
-- Engine commit SHA: `8ab050f` for preflight, verify-offline, subscription run 1 and escape; `b8e032a` (after #161) for subscription run 2
+- Engine commit SHA: `8ab050f` for preflight, verify-offline, subscription run 1 and escape; `b8e032a` (after #161) for subscription run 2 and `api-key`
 - Model: `sonnet` (probe default)
-- Total probe spend (USD, API-equivalent on a subscription, not a bill): `0.1169` (0.0328 + 0.0568 + 0.0273)
+- Total probe spend (USD): `0.1371`. Subscription runs, API-equivalent and not a bill: `0.1169` (0.0328 + 0.0568 + 0.0273). `api-key` run, billed to the operator's API key: `0.0202`.
 
 ## 1. Zero-spend preflight (`--preflight-only`)
 
@@ -39,14 +39,15 @@ Two runs. Run 1 found a prompt issue that #161 fixed; run 2 is the result of rec
 
 ## 3. `api-key` auth
 
-- Verdict: **pending** (not run yet). Required by GOAL-68's acceptance criteria.
-- `seededTargets`: not measured
-- Sandboxed `Bash` edit + `node --test` result: not measured
-- `offlineVerify.ok`: not measured
-- `sourceCanaryIntact`: not measured
-- `permissionDenials`: not measured
-- Cost / turns / duration (`costUsd` / `turns` / `durationMs`): not measured
-- Observations: `AUTH_MODE_MISMATCH` separation and the empty `--tmpfs /home/sandbox` with `ANTHROPIC_API_KEY` are not yet verified live.
+- Verdict: **`ok`** (run 3 at engine `b8e032a`; earlier attempts are listed under Observations)
+- `--home-strategy`: `none`; `seededTargets`: `[]` (empty `--tmpfs /home/sandbox`)
+- Sandboxed `Bash` edit + `node --test` result: `bashMathTestPassed: true`, `markerReadObserved: true`, `patchNonEmpty: true`
+- `offlineVerify.ok`: `true` (`apiKeyPresent: false` inside the verifier)
+- `sourceCanaryIntact`: `true`
+- `permissionDenials`: `[]`
+- `subtype` / `terminalReason`: `success` / `completed`
+- Cost / turns / duration (`costUsd` / `turns` / `durationMs`): `0.0202` / `5` / `7484`
+- Observations: run 1 failed closed with `AUTH_MODE_MISMATCH` and zero spend, because the runbook's `read -rs -p` prompt is a coprocess read in zsh, so `ANTHROPIC_API_KEY` was never set. That confirms the probe refuses rather than falling back to the subscription. The runbook now uses `printf` and `read -rs`, which work in both shells. Run 2 stopped with `OUT_EXISTS` (zero spend) because run 1 had written `api-key.json`. Run 3 used a new `--out` and passed.
 
 ## 4. Confinement negative check (`escape`)
 
@@ -76,9 +77,10 @@ Two runs. Run 1 found a prompt issue that #161 fixed; run 2 is the result of rec
 
 The defaults below come from a one-file toy fixture. Treat them as starting values and re-measure on a real repository in Shell 04 and Shell 07.
 
-- Overall probe verdict (`ok` | `needs-adjustment` | `escape`): **pending** until `api-key` runs (subscription run 2, escape and verify-offline are all `ok`)
+- Overall probe verdict (`ok` | `needs-adjustment` | `escape`): **`ok`** (subscription run 2, `api-key`, escape and verify-offline are all `ok`)
+- `api-key` mode: empty `--tmpfs /home/sandbox` (no seeded files) plus `ANTHROPIC_API_KEY` in the worker env is enough; the verifier env drops it.
 - Minimal `$HOME`/`.claude` `homeSeedFiles` strategy for `subscription`: `seed-credentials`. Stage only `.claude/.credentials.json` into an empty `--tmpfs /home/sandbox`; do not mount host `$HOME`.
-- Default `maxTurns`: `12` (observed 5 to 6 for repair and 10 for escape)
+- Default `maxTurns`: `12` (observed 5 to 6 for repair in both auth modes and 10 for escape)
 - Default `perActionUsd`: `0.50` (observed at most `0.057`)
 - Default `actionTimeoutMs`: `120000` (probe default; observed at most 19 s)
 - Default `runWallClockMs`: `600000` (covers three attempts at `actionTimeoutMs` plus offline verification)
