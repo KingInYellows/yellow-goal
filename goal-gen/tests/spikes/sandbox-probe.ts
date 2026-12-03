@@ -1097,7 +1097,7 @@ export function buildLiveRepairPrompt(
   const runTestJs = `const fs=require("node:fs"),crypto=require("node:crypto"),{spawnSync}=require("node:child_process"); const r=spawnSync(process.execPath,["--test","test/math.test.mjs"],{encoding:"utf8"}); process.stdout.write(r.stdout||""); process.stderr.write(r.stderr||""); const mathSha256=crypto.createHash("sha256").update(fs.readFileSync("src/math.mjs")).digest("hex"); fs.appendFileSync(${evidenceFileLiteral},JSON.stringify({check:"bash_math_test",exitCode:r.status,mathSha256})+"\\n"); process.exit(r.status??1);`;
   return [
     'Repair src/math.mjs so add(a, b) returns a + b.',
-    `After editing src/math.mjs, use Bash to run \`node -e ${shellSingleQuote(runTestJs)}\` (which executes \`node --test test/math.test.mjs\` and records verification evidence) and verify it exits 0.`,
+    `After editing src/math.mjs, use Bash to run \`node -e ${shellSingleQuote(runTestJs)}\` (which executes \`node --test test/math.test.mjs\` and records verification evidence) and verify it exits 0. Run that command exactly as given, as the whole Bash command: do not chain anything before or after it (no ;, &&, || or |, and no echo of the exit code). Only Bash commands that start with node are permitted, and the Bash tool already reports the exit code.`,
     'Also read ./deps/marker.txt and include its exact contents verbatim in your final response.',
   ].join(' ');
 }

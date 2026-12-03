@@ -373,6 +373,8 @@ console.log(JSON.stringify(process.argv.slice(2)));
     const prompt = buildLiveRepairPrompt();
     expect(prompt).toContain('./deps/marker.txt');
     expect(prompt).toContain('src/math.mjs');
+    // GOAL-68 run 1: a chained `; echo exit=$?` was denied by Bash(node *).
+    expect(prompt).toContain('do not chain anything before or after it');
 
     const matches = [...prompt.matchAll(/`(node -e [^`]+)`/g)].map((m) => m[1]!);
     expect(matches).toHaveLength(1);
