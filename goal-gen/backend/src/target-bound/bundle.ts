@@ -13,6 +13,7 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -344,13 +345,31 @@ export function writeTargetBoundBundleArtifacts(
     complete: () => {
       if (closed) throw new Error(`bundle ${resolved} is already closed`);
       try {
+        // Re-check the binding first, so a bundle moved while publication was awaited never
+        // receives the marker.
+        assertBundleBound(parentFd, parent, bundleName, heldDirFd);
         const root = pathThroughFd(heldDirFd, realpathSync(resolved));
         const markerTmp = `${TARGET_BOUND_COMPLETE_MARKER}.tmp`;
+        const marker = path.join(root, TARGET_BOUND_COMPLETE_MARKER);
         writeTextExclusive(root, markerTmp, `${TargetBoundBundleSchemaVersion}\n`);
-        renameSync(path.join(root, markerTmp), path.join(root, TARGET_BOUND_COMPLETE_MARKER));
-        fsyncSync(heldDirFd);
-        assertBundleBound(parentFd, parent, bundleName, heldDirFd);
-        fsyncSync(parentFd);
+        renameSync(path.join(root, markerTmp), marker);
+        try {
+          fsyncSync(heldDirFd);
+          assertBundleBound(parentFd, parent, bundleName, heldDirFd);
+          fsyncSync(parentFd);
+        } catch (err) {
+          // A failed finalization never leaves a replayable COMPLETE behind (removed through the
+          // held descriptor, so it reaches the bundle wherever it now is).
+          try {
+            unlinkSync(marker);
+            fsyncSync(heldDirFd);
+          } catch (cleanupErr) {
+            throw new Error(`finalizing ${resolved} failed and its COMPLETE marker could not be removed`, {
+              cause: new AggregateError([err, cleanupErr]),
+            });
+          }
+          throw err;
+        }
       } finally {
         close();
       }
