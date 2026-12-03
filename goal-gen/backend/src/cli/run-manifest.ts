@@ -22,6 +22,7 @@ import {
 } from '../orchestrator/guardrails';
 import { canonicalJson } from '../packs/canonical-json';
 import { sha256Hex } from '../packets/checksums';
+import type { TargetBoundManifest } from '../target-bound/manifest';
 import {
   candidateProfileDigest,
   getCandidateOfflineProfile,
@@ -162,8 +163,14 @@ export function computeRequestHash(request: RepositoryGoalRequest): string {
   return sha256Hex(canonicalJson(request));
 }
 
+export type AnyRunManifest = RunManifest | TargetBoundManifest;
+
 /** Hash input is `canonicalJson(manifest)` — sorted keys, 2-space indent, trailing newline. */
 export function computeManifestHash(manifest: RunManifest): string {
+  return sha256Hex(canonicalJson(manifest));
+}
+
+export function computeAnyManifestHash(manifest: AnyRunManifest): string {
   return sha256Hex(canonicalJson(manifest));
 }
 

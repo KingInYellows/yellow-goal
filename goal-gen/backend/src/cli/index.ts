@@ -138,11 +138,43 @@ async function dispatch(argv: string[]): Promise<number> {
         return 0;
       }
       if (sub === 'reproduce') {
+        let hasTargetBoundFlag = false;
+        const positional: string[] = [];
+        for (let i = 0; i < subRest.length; i += 1) {
+          const arg = subRest[i]!;
+          if (arg === '--json') continue;
+          if (arg === '--allow-ro-mount-drift') {
+            hasTargetBoundFlag = true;
+            continue;
+          }
+          if (arg === '--approval') {
+            hasTargetBoundFlag = true;
+            if (i + 1 < subRest.length) i += 1;
+            continue;
+          }
+          if (arg.startsWith('--approval=')) {
+            hasTargetBoundFlag = true;
+            continue;
+          }
+          if (!arg.startsWith('-')) {
+            positional.push(arg);
+          }
+        }
+        const resolvedDir = positional.length === 1 ? path.resolve(positional[0]!) : undefined;
+        const {
+          peekTargetBoundCompleteMarker,
+          runTargetBoundReproduce,
+          TargetBoundBundleSchemaVersion,
+        } = await import('../target-bound/bundle');
+        const targetBoundSchema =
+          resolvedDir !== undefined ? peekTargetBoundCompleteMarker(resolvedDir) : undefined;
+        if (hasTargetBoundFlag || targetBoundSchema === TargetBoundBundleSchemaVersion) {
+          writeSuccess(await runTargetBoundReproduce(subRest));
+          return 0;
+        }
         const { peekCompleteMarker } = await import('./committed-source-bundle');
         const { CommittedSourceSchemaVersion } = await import('./committed-source-profiles');
-        const positional = subRest.filter((value) => value !== '--json');
-        const schema =
-          positional.length === 1 ? peekCompleteMarker(path.resolve(positional[0]!)) : undefined;
+        const schema = resolvedDir !== undefined ? peekCompleteMarker(resolvedDir) : undefined;
         if (schema === CommittedSourceSchemaVersion) {
           const { runCommittedSourceReproduce } = await import('./committed-source-command');
           writeSuccess(await runCommittedSourceReproduce(subRest));
