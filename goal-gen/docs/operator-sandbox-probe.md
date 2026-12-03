@@ -119,10 +119,10 @@ Observations to record:
 
 ### Step 5 — Live `api-key` auth + sandboxed `Bash` probe (human TTY, real spend)
 
-Run in a subshell with `ANTHROPIC_API_KEY` prompted without echo and exported only for that subshell (so the secret is not saved to shell history):
+Run in a subshell with `ANTHROPIC_API_KEY` prompted without echo (works in bash and zsh; zsh treats `read -p` as a coprocess read) and exported only for that subshell (so the secret is not saved to shell history):
 
 ```bash
-( IFS= read -rs -p 'ANTHROPIC_API_KEY: ' ANTHROPIC_API_KEY; echo >&2; export ANTHROPIC_API_KEY; probe api-key --confirm-live-probe --max-budget-usd 0.50 --out "$OUT/api-key.json" )
+( printf 'ANTHROPIC_API_KEY: ' >&2; IFS= read -rs ANTHROPIC_API_KEY; echo >&2; export ANTHROPIC_API_KEY; probe api-key --confirm-live-probe --max-budget-usd 0.50 --out "$OUT/api-key.json" )
 ```
 
 Observations to record:
