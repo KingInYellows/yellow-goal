@@ -29,8 +29,10 @@ export const SUBSCRIPTION_CREDENTIALS_RELATIVE = '.claude/.credentials.json';
 
 /**
  * Engine-constant deny rules for the target-bound worker. Unlike the Layer-4a worker, `Bash` is
- * not denied here: it runs confined by the sandbox. Writes to settings, MCP config, local
- * instructions and git metadata stay denied anywhere in the checkout, and network tools stay off.
+ * not denied here: it runs confined by the sandbox. The write-tool denies (Edit, Write, MultiEdit)
+ * cover settings, MCP config, local instructions and git metadata anywhere in the checkout, and
+ * network tools stay off. An allowed `Bash` command can still write those paths inside the
+ * disposable checkout; that is contained because only the filtered `allowedPaths` patch leaves it.
  */
 export const TARGET_BOUND_DENY_RULES: readonly string[] = [
   ...WRITE_TOOLS.flatMap((tool) =>

@@ -8,7 +8,7 @@
  * file's device and inode; an append opens `O_APPEND|O_NOFOLLOW` and refuses unless it reached the
  * same inode, so a file swapped in at the path between attempts is never written.
  */
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, fsyncSync, openSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, openSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { O_NOFOLLOW_FLAG } from '../cli/fd-path';
 import type { SpendExitClass } from './outcome';
@@ -83,14 +83,28 @@ export function openTargetBoundSpendLedger(ledgerPath: string): TargetBoundSpend
         }
         closeSync(fd);
       } else {
-        const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_APPEND | O_NOFOLLOW_FLAG);
+        // O_NONBLOCK: a FIFO swapped in at the path fails the open (ENXIO) instead of blocking it.
+        const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_APPEND | O_NOFOLLOW_FLAG | (fsConstants.O_NONBLOCK ?? 0));
         try {
           const st = fstatSync(fd);
           if (!st.isFile() || st.dev !== identity.dev || st.ino !== identity.ino) {
             throw new Error(`spend ledger ${ledgerPath} was replaced after its first entry`);
           }
-          writeAll(fd, data);
-          fsyncSync(fd);
+          try {
+            writeAll(fd, data);
+            fsyncSync(fd);
+          } catch (err) {
+            // Never leave a partial JSON line: cut the file back to its pre-append length.
+            try {
+              ftruncateSync(fd, st.size);
+              fsyncSync(fd);
+            } catch (cleanupErr) {
+              throw new Error(`append to ${ledgerPath} failed and the partial line could not be removed`, {
+                cause: new AggregateError([err, cleanupErr]),
+              });
+            }
+            throw err;
+          }
         } finally {
           closeSync(fd);
         }

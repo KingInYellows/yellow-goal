@@ -18,6 +18,7 @@ import {
   extractFilteredCandidatePatch,
   materializeDetachedBaseCheckout,
   publishCandidateBranch,
+  rollbackCandidateBranch,
   verifyTargetBoundPatch,
   type TargetBoundVerificationResult,
 } from '../../backend/src/target-bound';
@@ -328,5 +329,42 @@ describe('non-force local candidate branch publisher (TBX-R27)', () => {
       spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', candidateRefName('run-mismatched-patch')])
         .status,
     ).toBe(1);
+  });
+});
+
+describe('candidate ref rollback (TBX-R27 step 4)', () => {
+  const refName = candidateRefName('run-rollback');
+  const refExists = (ref: string): boolean => spawnSync('git', ['-C', targetRepo, 'show-ref', '--verify', '--quiet', ref]).status === 0;
+
+  // Any commit the target already has stands in for the candidate commit here.
+  it('deletes the candidate ref only while it still points at the candidate commit', () => {
+    runGit(targetRepo, ['update-ref', refName, headSha]);
+    rollbackCandidateBranch(targetRepo, refName, headSha);
+    expect(refExists(refName)).toBe(false);
+    expect(runGit(targetRepo, ['rev-parse', 'HEAD'])).toBe(headSha);
+  });
+
+  it('leaves a moved ref in place and throws', () => {
+    runGit(targetRepo, ['update-ref', refName, baseSha]);
+    expect(() => rollbackCandidateBranch(targetRepo, refName, headSha)).toThrow(/failed to roll back/);
+    expect(runGit(targetRepo, ['rev-parse', refName])).toBe(baseSha);
+  });
+
+  it('refuses refs outside goal-gen/candidate/, malformed commits and the all-zero OID before running git', () => {
+    expect(() => rollbackCandidateBranch(targetRepo, 'refs/heads/operator-branch', headSha)).toThrow(/outside goal-gen\/candidate/);
+    expect(() => rollbackCandidateBranch(targetRepo, refName, 'abc')).toThrow(/invalid candidate commit/);
+    expect(() => rollbackCandidateBranch(targetRepo, refName, '0'.repeat(40))).toThrow(/invalid candidate commit/);
+    expect(runGit(targetRepo, ['rev-parse', 'operator-branch'])).toBe(headSha);
+  });
+
+  it('does not follow a symbolic candidate ref to the branch it names', () => {
+    runGit(targetRepo, ['update-ref', 'refs/heads/victim', headSha]);
+    runGit(targetRepo, ['symbolic-ref', refName, 'refs/heads/victim']);
+    try {
+      rollbackCandidateBranch(targetRepo, refName, headSha);
+    } catch {
+      // Either outcome is fine as long as the branch it points at survives.
+    }
+    expect(runGit(targetRepo, ['rev-parse', 'refs/heads/victim'])).toBe(headSha);
   });
 });

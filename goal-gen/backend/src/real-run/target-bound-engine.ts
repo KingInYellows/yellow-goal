@@ -469,12 +469,16 @@ async function runConsumed(
         exitCode: run.exitCode ?? null,
         stderrTail: tail(run.stderr, STDERR_EVIDENCE_CHARS),
       };
-      const exitClass: SpendExitClass =
+      let exitClass: SpendExitClass =
         run.status === 'succeeded'
           ? 'success'
           : run.failureClass === 'cancel' && wallClockExpired
             ? 'wall-clock'
             : (run.failureClass ?? 'error-result');
+      // The engine re-checks the metering itself: a success with no cost, or a cost above this
+      // attempt's approved budget, fails closed (and is still ledgered) before any verification.
+      if (exitClass === 'success' && run.costUsd === undefined) exitClass = 'cost-unmetered';
+      else if (exitClass === 'success' && run.costUsd !== undefined && run.costUsd > budgetUsd) exitClass = 'budget';
       if (exitClass !== 'success' && TARGET_BOUND_NOT_SPAWNED.has(run.failureClass ?? 'error-result')) {
         return failed(exitClass, { stage: 'worker', ...workerEvidence, spawned: false });
       }
@@ -495,7 +499,13 @@ async function runConsumed(
       }
       if (spendHookError !== undefined) return failed('engine-error', { stage: 'onSpend', message: spendHookError });
       // Any worker failure ends the run: no repair, no candidate ref (TBX-R25).
-      if (exitClass !== 'success') return failed(exitClass, { stage: 'worker', ...workerEvidence });
+      if (exitClass !== 'success') {
+        return failed(exitClass, {
+          stage: 'worker',
+          ...workerEvidence,
+          ...(exitClass === 'budget' && run.status === 'succeeded' ? { reportedCostUsd: run.costUsd ?? null, attemptBudgetUsd: budgetUsd } : {}),
+        });
+      }
 
       // 4. The filtered candidate: allowedPaths only, out-of-scope residue recorded and dropped.
       let extracted: ReturnType<typeof extractFilteredCandidatePatch>;
@@ -633,6 +643,11 @@ async function runConsumed(
     }
 
     if (!accepted) {
+      try {
+        assertSourceCanaryIntact(canary);
+      } catch (err) {
+        return failed('source-mutated', { message: errorMessage(err), ...unpersisted });
+      }
       try {
         persistTargetBoundBundleExclusive(bundleDir, bundle, last.patch, reservationParentFd(reservation, bundleDir));
       } catch (err) {

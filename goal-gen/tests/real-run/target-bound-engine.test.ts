@@ -366,13 +366,28 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
     const s = await setup({ maxAttempts: 1 });
     const worker = fakeWorker([async (input) => {
       await writeApp('2')(input);
-      return { status: 'failed', failureClass: 'cost-unmetered', costUsd: undefined };
+      return { status: 'succeeded', costUsd: undefined };
     }]);
     const outcome = await run(s, worker);
     expect(outcome.kind).toBe('worker-failed');
     if (outcome.kind !== 'worker-failed') return;
     expect(outcome.reason).toBe('cost-unmetered');
     expect(ledger(s)).toMatchObject([{ costUsd: null, exitClass: 'cost-unmetered' }]);
+    expect(refExists(s)).toBe(false);
+  });
+
+  it('a reported cost above the attempt budget fails closed as budget and is still ledgered', async () => {
+    const s = await setup({ maxAttempts: 1 });
+    const worker = fakeWorker([async (input) => {
+      await writeApp('2')(input);
+      return { status: 'succeeded', costUsd: input.maxBudgetUsd + 0.01 };
+    }]);
+    const outcome = await run(s, worker);
+    expect(outcome.kind).toBe('worker-failed');
+    if (outcome.kind !== 'worker-failed') return;
+    expect(outcome.reason).toBe('budget');
+    expect(ledger(s)).toMatchObject([{ exitClass: 'budget' }]);
+    expect(existsSync(s.bundleDir)).toBe(false);
     expect(refExists(s)).toBe(false);
   });
 

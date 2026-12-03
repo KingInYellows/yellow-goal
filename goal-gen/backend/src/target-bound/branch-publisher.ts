@@ -242,19 +242,21 @@ export async function publishCandidateBranch(
 
 /**
  * Compare-and-delete rollback of a candidate ref this run created (TBX-R27 step 4): deletes
- * `refName` only while it still points at `candidateCommit`, so a ref that moved is never removed.
+ * `refName` only while it still points at `candidateCommit`, so a ref that moved is never removed,
+ * and never follows a symbolic ref (`--no-deref`).
  * Touches no other ref, `HEAD`, the index or the working tree.
  */
 export function rollbackCandidateBranch(targetRepository: string, refName: string, candidateCommit: string): void {
   if (!refName.startsWith('refs/heads/goal-gen/candidate/')) {
     throw new Error(`refusing to roll back a ref outside goal-gen/candidate/: ${refName}`);
   }
-  if (!/^[0-9a-f]{40}$/.test(candidateCommit)) {
+  // An all-zero old OID would make `update-ref -d` delete unconditionally.
+  if (!/^[0-9a-f]{40}$/.test(candidateCommit) || candidateCommit === ZERO_OID) {
     throw new Error(`invalid candidate commit for rollback: ${candidateCommit}`);
   }
   const identity = resolveTargetRepoIdentity(targetRepository);
   const res = runTargetBoundGit(
-    [`--git-dir=${identity.gitDir}`, 'update-ref', '-d', refName, candidateCommit],
+    [`--git-dir=${identity.gitDir}`, 'update-ref', '--no-deref', '-d', refName, candidateCommit],
     identity.repoPath,
   );
   if (res.status !== 0) {

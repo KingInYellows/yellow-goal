@@ -2,7 +2,7 @@
  * TBX-R24: the target-bound ledger creates the file exclusively on the first entry, appends later
  * entries to that same inode through the held parent, and refuses a file swapped in between.
  */
-import { closeSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -54,6 +54,22 @@ describe('target-bound spend ledger', () => {
     const ledgerPath = path.join(dir, 'spend.jsonl');
     writeFileSync(ledgerPath, 'pre-existing\n');
     expect(() => openTargetBoundSpendLedger(ledgerPath).append(entry(1), parentFd)).toThrow(/EEXIST/);
+    expect(readFileSync(ledgerPath, 'utf8')).toBe('pre-existing\n');
+  });
+
+  it('refuses to append once the parent directory was swapped', () => {
+    const ledgerPath = path.join(dir, 'spend.jsonl');
+    const ledger = openTargetBoundSpendLedger(ledgerPath);
+    ledger.append(entry(1), parentFd);
+    renameSync(dir, `${dir}-moved`);
+    mkdirSync(dir);
+    try {
+      expect(() => ledger.append(entry(2), parentFd)).toThrow(/now resolves to/);
+      expect(existsSync(ledgerPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      renameSync(`${dir}-moved`, dir);
+    }
   });
 
   it('refuses to append to a file swapped in after the first entry', () => {
