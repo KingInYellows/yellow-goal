@@ -16,7 +16,7 @@ Template: [`_template.md`](_template.md).
 | [0006](0006-extraction-via-claude-p.md) | Goal extraction via headless `claude -p` | accepted |
 | [0007](0007-hybrid-replanning.md) | Hybrid replanning with bounded re-extraction | accepted |
 | [0008](0008-completion-policy.md) | Definition of done via operator-confirmed `completionPolicy` | accepted |
-| [0009](0009-worktree-isolation.md) | Worktrees = collision-avoidance, not a sandbox; containers at M2 | accepted |
+| [0009](0009-worktree-isolation.md) | Worktrees = collision-avoidance, not a sandbox; containers at M2 | accepted (bwrap timing amended by [0022](0022-target-bound-verified-execution.md)) |
 | [0010](0010-guardrail-defaults.md) | Guardrail defaults & cap-trip behavior | accepted |
 | [0011](0011-single-admin-auth.md) | Single-admin auth on a local Proxmox LXC/VM | accepted |
 | [0012](0012-metrics-gate-vs-observed.md) | Success metrics: gate vs observed split | accepted |
@@ -29,4 +29,5 @@ Template: [`_template.md`](_template.md).
 | [0019](0019-operator-recipe-ci-gate.md) | Operator Path A/B recipe is a third CI gate | accepted |
 | [0020](0020-approval-gated-real-execution.md) | Approval-gated real execution (VS layer 4a): single-use, TTY-minted, hash-bound approvals | superseded by [0021](0021-fresh-approval-challenge-and-no-state-dir.md) |
 | [0021](0021-fresh-approval-challenge-and-no-state-dir.md) | Fresh per-ceremony approval challenge; no `--state-dir` on the real run | accepted |
+| [0022](0022-target-bound-verified-execution.md) | Target-bound verified execution (VS layer 5): bwrap sandbox, offline verifier, bounded repair loop, local candidate branch, Protocol v3 | accepted |
 | [0023](0023-default-orchestration-profile-5-5.md) | Default orchestration profile moves to `claude-fable-opus-sonnet@2` | accepted |
