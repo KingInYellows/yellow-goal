@@ -100,6 +100,8 @@ const RESERVED_SANDBOX_MOUNT_TARGETS = new Set([
 
 interface LiveSandboxEntry {
   bwrapPid: number;
+  /** True once Node has reaped bwrap; its group id may then be reused. */
+  reaped: () => boolean;
   getInnerPid1: () => { pid: number; start: string | undefined } | undefined;
   sweepDescendants: () => boolean;
 }
@@ -115,7 +117,8 @@ function registerLiveSandbox(entry: LiveSandboxEntry): void {
         if (innerPid1 !== undefined) {
           safeKillVerifiedPid(innerPid1.pid, innerPid1.start, 'SIGKILL');
         }
-        safeKillGroup(live.bwrapPid, 'SIGKILL');
+        if (live.reaped()) killReapedGroupMembers(live.bwrapPid);
+        else safeKillGroup(live.bwrapPid, 'SIGKILL');
         live.sweepDescendants();
       }
     });
@@ -1094,6 +1097,24 @@ function processGroupAlive(pgid: number): boolean {
   return false;
 }
 
+/**
+ * Post-reap stand-in for `kill(-pgid)`: SIGKILLs each live member of bwrap's old process group by
+ * PID, re-checking its start time just before the signal. A group id is reused only by a new
+ * process whose PID equals it, so a live process with PID `pgid` means the id may belong to
+ * someone else now and nothing is signalled (GOAL-77).
+ */
+function killReapedGroupMembers(pgid: number): void {
+  if (!PROC_AVAILABLE || pgid <= 0) return;
+  const members: Array<[number, string]> = [];
+  for (const pid of listProcPids()) {
+    const stat = readProcStat(pid);
+    if (stat === undefined || stat.pgrp !== pgid || !isLiveState(stat.state)) continue;
+    if (pid === pgid) return;
+    members.push([pid, stat.start]);
+  }
+  for (const [pid, start] of members) safeKillVerifiedPid(pid, start, 'SIGKILL');
+}
+
 class SandboxDescendantTracker {
   private readonly known = new Map<number, string>();
   private readonly rootStart: string | undefined;
@@ -1116,13 +1137,32 @@ class SandboxDescendantTracker {
       if (siblings) siblings.push(pid);
       else children.set(stat.ppid, [pid]);
     }
+    const queue: number[] = [];
     const root = stats.get(this.rootPid);
-    if (this.rootStart === undefined || root === undefined || root.start !== this.rootStart) {
-      return stats;
+    if (this.rootStart !== undefined && root !== undefined && root.start === this.rootStart) {
+      queue.push(this.rootPid);
+      // While bwrap is unreaped its process-group id cannot be reused, so every live member of
+      // that group belongs to this sandbox. Record them now: after the reap only these
+      // identity-verified (pid, start) pairs may be signalled, never the group id (GOAL-77).
+      for (const [pid, stat] of stats) {
+        if (pid !== this.rootPid && stat.pgrp === this.rootPid && isLiveState(stat.state)) {
+          this.known.set(pid, stat.start);
+          queue.push(pid);
+        }
+      }
     }
-    const queue = [this.rootPid];
+    // A live process whose (pid, start) is already known is still this sandbox's, so its
+    // children are too, even once bwrap is gone and they were never reachable from it.
+    for (const [pid, start] of this.known) {
+      const stat = stats.get(pid);
+      if (stat !== undefined && stat.start === start && isLiveState(stat.state)) queue.push(pid);
+    }
+    const walked = new Set<number>();
     while (queue.length > 0) {
-      for (const pid of children.get(queue.pop()!) ?? []) {
+      const parent = queue.pop()!;
+      if (walked.has(parent)) continue;
+      walked.add(parent);
+      for (const pid of children.get(parent) ?? []) {
         const stat = stats.get(pid)!;
         if (isLiveState(stat.state)) this.known.set(pid, stat.start);
         queue.push(pid);
@@ -1339,6 +1379,7 @@ function spawnBwrapProcess(
       bwrapPid > 0
         ? {
             bwrapPid,
+            reaped: () => bwrapReaped,
             getInnerPid1: () =>
               jsonStatus.childPid !== undefined
                 ? { pid: jsonStatus.childPid, start: jsonStatus.childPidStart }
@@ -1365,8 +1406,10 @@ function spawnBwrapProcess(
           // If inner PID 1 somehow survived bwrap monitor exit, zap its PID namespace only if start matches.
           safeKillVerifiedPid(jsonStatus.childPid, jsonStatus.childPidStart, 'SIGKILL');
         }
+        // bwrap is reaped here, so its PID and group id may already name someone else: signal
+        // start-time-verified PIDs only, never the group id (GOAL-77).
         tracker.sweep();
-        if (processGroupAlive(bwrapPid)) safeKillGroup(bwrapPid, 'SIGKILL');
+        killReapedGroupMembers(bwrapPid);
         pipeTimer = setTimeout(() => {
           pipesHeld = true;
           child.stdout?.destroy();
@@ -1493,8 +1536,9 @@ function spawnBwrapProcess(
       if (jsonStatus.childPid !== undefined) {
         safeKillVerifiedPid(jsonStatus.childPid, jsonStatus.childPidStart, 'SIGKILL');
       }
+      // 'close' follows the reap; see the 'exit' handler for why the group id is not signalled.
       tracker.sweep();
-      if (processGroupAlive(bwrapPid)) safeKillGroup(bwrapPid, 'SIGKILL');
+      killReapedGroupMembers(bwrapPid);
 
       void waitForSandboxGone(bwrapPid, tracker, options.groupGoneTimeoutMs).then((gone) => {
         finalize(!gone || pipesHeld);

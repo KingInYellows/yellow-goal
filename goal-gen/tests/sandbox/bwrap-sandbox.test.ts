@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -251,8 +252,13 @@ process.exit(1);
   });
 });
 
+// The reaped-bwrap fixtures read /proc start times, and the first one detaches its holder with the
+// setsid(1) binary, which macOS and other non-Linux hosts lack.
+const HAS_PROC = existsSync('/proc/self/stat');
+const HAS_SETSID = spawnSync('/bin/sh', ['-c', 'command -v setsid'], { stdio: 'ignore' }).status === 0;
+
 describe('BwrapSandboxAdapter SIGKILL escalation after bwrap exit (GOAL-75)', () => {
-  it('does not signal the reaped bwrap PID or its group id when the hard kill fires after bwrap exits', async () => {
+  it.skipIf(!HAS_PROC || !HAS_SETSID)('does not signal the reaped bwrap PID or its group id when the hard kill fires after bwrap exits', async () => {
     const dir = makeTempDir('goal-gen-bwrap-reaped-');
     const checkout = path.join(dir, 'checkout');
     mkdirSync(checkout);
@@ -326,6 +332,84 @@ setTimeout(() => process.exit(0), 300);
       (k) => (k.pid === bwrapPid || k.pid === -bwrapPid) && k.signal === 'SIGKILL',
     );
     expect(sigkillsAtBwrap).toEqual([]);
+  });
+
+  it.skipIf(!HAS_PROC)('kills surviving group members by verified PID, never the group id, once bwrap is reaped (GOAL-77)', async () => {
+    const dir = makeTempDir('goal-gen-bwrap-reaped-group-');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(checkout);
+    const pidFile = path.join(dir, 'bwrap.pid');
+    const memberPidFile = path.join(dir, 'member.pid');
+
+    // The member stays in bwrap's process group, ignores SIGTERM and outlives bwrap, so the
+    // group is still populated when the exit and close cleanup run after the reap. Before
+    // GOAL-77 that cleanup sent SIGKILL to -bwrapPid.
+    const member = `process.on('SIGTERM', () => {}); setTimeout(() => {}, 8000);`;
+    const stubBwrap = path.join(dir, 'stub-bwrap.mjs');
+    writeExecutableScript(
+      stubBwrap,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('bubblewrap 0.9.0'); process.exit(0); }
+const sep = args.indexOf('--');
+const cmd = args[sep + 1];
+const cmdArgs = args.slice(sep + 2);
+fs.writeSync(3, JSON.stringify({ 'child-pid': process.pid }) + '\\n');
+if (cmd === ${JSON.stringify(process.execPath)} && cmdArgs[0] === '-e' && cmdArgs[1] === 'process.exit(0)') {
+  fs.writeSync(3, JSON.stringify({ 'exit-code': 0 }) + '\\n');
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const memberChild = spawn(${JSON.stringify(process.execPath)}, ['-e', ${JSON.stringify(member)}], { stdio: 'ignore' });
+fs.writeFileSync(${JSON.stringify(memberPidFile)}, String(memberChild.pid));
+// Exit at once, so the member is usually reparented before any tracker snapshot reaches it and
+// only the post-reap group cleanup can find it.
+fs.writeSync(3, JSON.stringify({ 'exit-code': 0 }) + '\\n');
+process.exit(0);
+`,
+    );
+
+    const adapter = new BwrapSandboxAdapter({ bwrapBinary: stubBwrap, groupGoneTimeoutMs: 2_500 });
+    const kills: Array<{ pid: number; signal: unknown }> = [];
+    const realKill = process.kill.bind(process);
+    process.kill = ((pid: number, signal?: string | number) => {
+      kills.push({ pid, signal });
+      return realKill(pid, signal);
+    }) as typeof process.kill;
+    let memberPid: number | undefined;
+    try {
+      const res = await adapter.runVerifier(
+        { checkoutPath: checkout, roMounts: [] },
+        { command: 'hang', args: [], cwd: checkout, timeoutMs: 10_000 },
+      );
+      expect(res.killReason).toBe('none');
+      memberPid = Number(readFileSync(memberPidFile, 'utf8'));
+    } finally {
+      process.kill = realKill;
+      if (existsSync(memberPidFile)) {
+        try {
+          realKill(Number(readFileSync(memberPidFile, 'utf8')), 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+
+    const bwrapPid = Number(readFileSync(pidFile, 'utf8'));
+    // bwrap exited on its own, so every SIGKILL came from the post-reap cleanup paths.
+    expect(kills.filter((k) => (k.pid === bwrapPid || k.pid === -bwrapPid) && k.signal === 'SIGKILL')).toEqual([]);
+    expect(kills.some((k) => k.pid === memberPid && k.signal === 'SIGKILL')).toBe(true);
+    // A killed member may linger as a zombie until its new parent reaps it, so read its state.
+    let memberState = 'gone';
+    try {
+      const stat = readFileSync(`/proc/${memberPid}/stat`, 'utf8');
+      memberState = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0] ?? 'gone';
+    } catch {
+      // already reaped
+    }
+    expect(['gone', 'Z', 'X']).toContain(memberState);
   });
 });
 
