@@ -479,6 +479,22 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
     });
   });
 
+  it('a cancel that lands while the candidate is being published rolls the ref back and never reports verified', async () => {
+    const s = await setup({ maxAttempts: 1 });
+    const controller = new AbortController();
+    const outcome = await run(s, fakeWorker([writeApp('2')]), {
+      signal: controller.signal,
+      onCandidatePublished: () => controller.abort(),
+    });
+    expect(outcome.kind).toBe('worker-failed');
+    if (outcome.kind !== 'worker-failed') return;
+    expect(outcome.reason).toBe('cancel');
+    expect(outcome.evidence).toMatchObject({ stage: 'after-publish', bundleComplete: false, candidateRefRolledBack: true });
+    expect(refExists(s)).toBe(false);
+    expect(existsSync(path.join(s.bundleDir, TARGET_BOUND_COMPLETE_MARKER))).toBe(false);
+    expect(reservationsLeft(s)).toEqual([]);
+  });
+
   it('a bundle destination taken during the run is refused before the bundle write', async () => {
     const s = await setup();
     const worker = fakeWorker([

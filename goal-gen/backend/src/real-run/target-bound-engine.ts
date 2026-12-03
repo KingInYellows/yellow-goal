@@ -659,6 +659,7 @@ async function runConsumed(
     } catch (err) {
       return failed('candidate-publish-failed', { stage: 'pre-check', code: errorCode(err) ?? 'CANDIDATE_PUBLISH_FAILED', message: errorMessage(err), ...unpersisted });
     }
+    if (controller.signal.aborted) return failed(abortedReason(), { stage: 'before-publish', ...unpersisted });
     let pending: ReturnType<typeof writeTargetBoundBundleArtifacts>;
     try {
       pending = writeTargetBoundBundleArtifacts(bundleDir, bundle, last.patch, reservationParentFd(reservation, bundleDir));
@@ -688,8 +689,10 @@ async function runConsumed(
       });
     }
     const publishedHookError = observe(() => input.onCandidatePublished?.(published));
+    // A cancel or expiry that landed while the publisher was awaited never becomes `verified`.
+    const abortedAfterPublish = controller.signal.aborted ? abortedReason() : undefined;
     let completeError: string | undefined = publishedHookError;
-    if (completeError === undefined) {
+    if (completeError === undefined && abortedAfterPublish === undefined) {
       try {
         pending.complete();
       } catch (err) {
@@ -698,7 +701,7 @@ async function runConsumed(
     } else {
       pending.close();
     }
-    if (completeError !== undefined) {
+    if (completeError !== undefined || abortedAfterPublish !== undefined) {
       let rolledBack = true;
       let rollbackMessage: string | undefined;
       try {
@@ -707,13 +710,23 @@ async function runConsumed(
         rolledBack = false;
         rollbackMessage = errorMessage(err);
       }
-      return failed('evidence-destination-refused', {
-        stage: publishedHookError === undefined ? 'complete-marker' : 'onCandidatePublished',
-        message: completeError,
+      const rollback = {
         bundleDir,
         bundleComplete: false,
         candidateRefRolledBack: rolledBack,
         ...(rollbackMessage === undefined ? {} : { rollbackError: rollbackMessage, leftoverCandidateRef: published.refName }),
+      };
+      if (abortedAfterPublish !== undefined) {
+        return failed(abortedAfterPublish, {
+          stage: 'after-publish',
+          ...(publishedHookError === undefined ? {} : { hookError: publishedHookError }),
+          ...rollback,
+        });
+      }
+      return failed('evidence-destination-refused', {
+        stage: publishedHookError === undefined ? 'complete-marker' : 'onCandidatePublished',
+        message: completeError,
+        ...rollback,
       });
     }
     return {
