@@ -21,7 +21,9 @@ vi.mock('node:child_process', async (importOriginal) => {
 
 import { RunApprovalError } from '../../backend/src/cli/errors';
 import type { RunManifest } from '../../backend/src/cli/run-manifest';
-import { ClaudeCodeExecutor, REAL_RUN_DENY_RULES } from '../../backend/src/executors/claude-code-executor';
+import { AgxClaudeCodeExecutor, REAL_RUN_DENY_RULES } from '../../backend/src/executors/agx-claude-code-executor';
+import { ClaudeCodeExecutor } from '../../backend/src/executors/claude-code-executor';
+import { parseEnvelope } from '../../backend/src/executors/claude-process';
 import { createRealRunExecutor } from '../../backend/src/executors/real-run-executor';
 import type { Action } from '../../backend/src/planner/types';
 import type { Executor, RunContext } from '../../backend/src/types';
@@ -392,19 +394,19 @@ describe('real-run failure classes for kill reasons (AGX-R19)', () => {
   });
 });
 
-describe('direct realRun construction is validated (AGX-R12)', () => {
+describe('direct AgxClaudeCodeExecutor construction is validated (AGX-R12)', () => {
   const base = { allowedTools: ['Edit(./site.json)'], disallowedTools: [] as string[], maxBudgetUsd: 0.5, authMode: 'subscription' as const };
 
   it.each([[0], [-1], [Number.NaN], [20.01], [Number.POSITIVE_INFINITY]])('refuses maxBudgetUsd %s', (maxBudgetUsd) => {
-    expect(refusalCode(() => new ClaudeCodeExecutor({ realRun: { ...base, maxBudgetUsd } }))).toBe('MANIFEST_INVALID');
+    expect(refusalCode(() => new AgxClaudeCodeExecutor({ ...base, maxBudgetUsd }))).toBe('MANIFEST_INVALID');
   });
 
   it.each([[0], [1.5], [Number.NaN]])('refuses maxTurns %s', (maxTurns) => {
-    expect(refusalCode(() => new ClaudeCodeExecutor({ maxTurns, realRun: base }))).toBe('MANIFEST_INVALID');
+    expect(refusalCode(() => new AgxClaudeCodeExecutor({ maxTurns, ...base }))).toBe('MANIFEST_INVALID');
   });
 
   it.each([[['--settings']], [['']]])('refuses disallowed rule %j', (disallowedTools) => {
-    expect(refusalCode(() => new ClaudeCodeExecutor({ realRun: { ...base, disallowedTools } }))).toBe('MANIFEST_INVALID');
+    expect(refusalCode(() => new AgxClaudeCodeExecutor({ ...base, disallowedTools }))).toBe('MANIFEST_INVALID');
   });
 });
 
@@ -425,13 +427,16 @@ describe('permission mode is only ever acceptEdits (AGX-R11, exhaustive)', () =>
   });
 
   it.each(candidates.map((mode) => [mode]))(
-    'a realRun executor configured with %s either refuses or spawns acceptEdits',
+    'an AgxClaudeCodeExecutor configured with %s either refuses or spawns acceptEdits',
     async (mode) => {
-      let exec: ClaudeCodeExecutor | undefined;
+      let exec: AgxClaudeCodeExecutor | undefined;
       try {
-        exec = new ClaudeCodeExecutor({
+        exec = new AgxClaudeCodeExecutor({
           permissionMode: mode as never,
-          realRun: { allowedTools: ['Edit(./site.json)'], disallowedTools: [], maxBudgetUsd: 0.5, authMode: 'subscription' },
+          allowedTools: ['Edit(./site.json)'],
+          disallowedTools: [],
+          maxBudgetUsd: 0.5,
+          authMode: 'subscription',
         });
       } catch (err) {
         expect(err).toBeInstanceOf(RunApprovalError);
@@ -467,5 +472,67 @@ describe('per-attempt model override (GOAL-32)', () => {
     const run = await createRealRunExecutor(manifest()).run(action(), { ...ctx(), model: 'sonnet' });
     expect(run.status).toBe('succeeded');
     expect(flagValues(spawnedArgv(), '--model')).toEqual(['sonnet']);
+  });
+});
+
+describe('legacy ClaudeCodeExecutor isolation & compatibility (TBX-R1 / GOAL-15)', () => {
+  it('has no realRun field and preserves legacy costUsd: 0 / undefined failureClass, turns, durationMs', async () => {
+    const exec = new ClaudeCodeExecutor();
+    expect('realRun' in exec).toBe(false);
+
+    // Envelope with num_turns and duration_ms, but no total_cost_usd
+    spawnMock.mockImplementationOnce(() =>
+      fakeChild({ type: 'result', subtype: 'success', is_error: false, result: 'ok', num_turns: 3, duration_ms: 420 }),
+    );
+    const okRun = await exec.run(action(), ctx());
+    expect(okRun.status).toBe('succeeded');
+    expect(okRun.costUsd).toBe(0);
+    expect(okRun.failureClass).toBeUndefined();
+    expect(okRun.turns).toBeUndefined();
+    expect(okRun.durationMs).toBeUndefined();
+    expect(spawnedArgv()).not.toContain('--setting-sources');
+    expect(spawnedArgv()).not.toContain('--strict-mcp-config');
+    expect(spawnedArgv()).not.toContain('--tools');
+    expect(spawnedArgv()).not.toContain('--max-budget-usd');
+
+    // Refusal path preserves costUsd: 0 and leaves failureClass undefined
+    const refused = await exec.run(action({ prompt: 'p', permissionMode: 'unknown-mode' }), ctx());
+    expect(refused.status).toBe('failed');
+    expect(refused.costUsd).toBe(0);
+    expect(refused.failureClass).toBeUndefined();
+    expect(refused.turns).toBeUndefined();
+    expect(refused.durationMs).toBeUndefined();
+
+    // Error envelope failure path preserves costUsd: 0 and leaves failureClass/turns/durationMs undefined
+    spawnMock.mockImplementationOnce(() =>
+      fakeChild({ type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 10, duration_ms: 900 }),
+    );
+    const failedRun = await exec.run(action(), ctx());
+    expect(failedRun.status).toBe('failed');
+    expect(failedRun.costUsd).toBe(0);
+    expect(failedRun.failureClass).toBeUndefined();
+    expect(failedRun.turns).toBeUndefined();
+    expect(failedRun.durationMs).toBeUndefined();
+  });
+});
+
+describe('parseEnvelope resilience (GOAL-15)', () => {
+  it('terminates on a lone closing brace and handles large unmatched closing-brace streams in linear time', () => {
+    expect(parseEnvelope('}')).toBeNull();
+    const start = Date.now();
+    expect(parseEnvelope('}'.repeat(200_000))).toBeNull();
+    expect(Date.now() - start).toBeLessThan(200);
+  });
+
+  it('rejects an invalid terminal result instead of falling back to an earlier valid result', () => {
+    const earlier = JSON.stringify(SUCCESS_ENVELOPE);
+    const invalidTerminal = JSON.stringify({ ...SUCCESS_ENVELOPE, total_cost_usd: -1 });
+    expect(parseEnvelope(`${earlier}\n${invalidTerminal}`)).toBeNull();
+    expect(parseEnvelope(`prefix ${earlier}\nbanner ${invalidTerminal} trailing`)).toBeNull();
+  });
+
+  it('extracts a valid result envelope wrapped in banner braces', () => {
+    const parsed = parseEnvelope(`banner { ${JSON.stringify(SUCCESS_ENVELOPE)} }`);
+    expect(parsed).toMatchObject({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.08 });
   });
 });
