@@ -2,7 +2,7 @@
 
 > A research-and-build knowledge base for **GOAP** (Goal-Oriented Action Planning) applied to software-development agents, the **ruv.io / RuFlo "GOAL" generator**, and a blueprint for building a **self-hosted** version wired to your own coding-agent subscriptions (Claude Code, Codex, Antigravity/Gemini).
 
-**Last updated:** 2026-06-18
+**Last updated:** 2026-12-02
 **Produced by:** a multi-agent research fan-out (4 parallel research streams) + primary-source verification. Citations are inline throughout each doc.
 
 ---
@@ -49,14 +49,14 @@ This project answers three questions in depth:
 
 ## Build-ready scaffold — `goal-gen/`
 
-Seed for the actual application repo. Decisions locked: **v1 = M1 — a single executor (Claude Code `claude -p`), run serially**, with ground-truth verify + replanning and a minimal live view; multi-executor (Codex, Antigravity) + parallelism + full dashboard are **M2 fast-follow**. **TypeScript end-to-end**; **local, single-operator**, hosted on a **Proxmox LXC or VM**. Copy this folder out to start the repo.
+`goal-gen/` is the product subdirectory of this repo. Decisions locked: **v1 = M1 — a single executor (Claude Code `claude -p`), run serially**, with ground-truth verify + replanning and a minimal live view; multi-executor (Codex, Antigravity) + parallelism + full dashboard are **M2 fast-follow**. **TypeScript end-to-end**; **local, single-operator**, hosted on a **Proxmox LXC or VM**.
 
 | Path | What |
 |------|------|
 | [`goal-gen/docs/prd.md`](goal-gen/docs/prd.md) | Product Requirements Document — the source of truth for scope. |
 | [`goal-gen/CLAUDE.md`](goal-gen/CLAUDE.md) | Repo memory / "constitution" for Claude Code. |
 | [`goal-gen/AGENTS.md`](goal-gen/AGENTS.md) | Codex-compatible mirror of the rules. |
-| [`goal-gen/.claude/specs/`](goal-gen/.claude/specs/) | Component contracts: `planner`, `goal-extractor`, `orchestrator`, `executor-router`, `api`, `dashboard`. |
+| [`goal-gen/.claude/specs/`](goal-gen/.claude/specs/) | Component contracts: `planner`, `goal-extractor`, `orchestrator`, `executor-router`, `api`, `dashboard`, `packet-compiler`. |
 
 ## Suggested reading order
 

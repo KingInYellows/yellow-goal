@@ -79,7 +79,7 @@ $PermissionMode = switch ($Mode) {
 
 # Lead model resolution order: explicit env override, then the packet's own resolved
 # orchestration contract (contracts/orchestration.json lead.modelId — the source of truth),
-# then the claude-fable-opus-sonnet@1 profile's documented lead as a last-resort literal.
+# then the default claude-fable-opus-sonnet@2 profile's lead as a last-resort literal.
 $LeadModel = $env:YELLOW_GOAL_LEAD_MODEL
 if (-not $LeadModel) {
   $OrchContract = Join-Path $PacketRoot 'contracts/orchestration.json'
@@ -87,7 +87,7 @@ if (-not $LeadModel) {
     try { $LeadModel = (Get-Content $OrchContract -Raw | ConvertFrom-Json).lead.modelId } catch {}
   }
 }
-if (-not $LeadModel) { $LeadModel = 'claude-fable-5' }
+if (-not $LeadModel) { $LeadModel = 'claude-fable-5-1' }
 
 # The packet directory usually lives outside the target repository's worktree (it is a sibling
 # artifact, not part of the repository it describes). When that is the case, pass --add-dir so

@@ -1,6 +1,6 @@
 /**
  * The single construction site for the approval-gated real-run worker (ADR-0020). It maps an
- * approved run manifest onto `ClaudeCodeExecutor` options, so nothing but the manifest decides
+ * approved run manifest onto `AgxClaudeCodeExecutor` options, so nothing but the manifest decides
  * the worker's model, turns, timeout, tools, budget and auth mode. The mapping lives here, not in
  * the approval modules, because those must never import `executors/`.
  *
@@ -10,7 +10,7 @@
 import { RunApprovalError } from '../cli/errors';
 import { type RunManifest, RunManifestSchema } from '../cli/run-manifest';
 import type { Executor } from '../types';
-import { ClaudeCodeExecutor, type WorkerCommand } from './claude-code-executor';
+import { AgxClaudeCodeExecutor, type WorkerCommand } from './agx-claude-code-executor';
 
 export interface RealRunExecutorOverrides {
   /** Test-only fake worker (AGX-R15). Production callers never pass it (static test). */
@@ -25,18 +25,16 @@ export function createRealRunExecutor(manifest: RunManifest, opts: RealRunExecut
     });
   }
   const approved = parsed.data;
-  return new ClaudeCodeExecutor({
+  return new AgxClaudeCodeExecutor({
     model: approved.model,
     maxTurns: approved.maxTurns,
     timeoutMs: approved.actionTimeoutMs,
     // The executor resolves this through the acceptEdits-only resolver (AGX-R11).
     permissionMode: approved.permissionMode,
     ...(opts.workerCommand ? { workerCommand: opts.workerCommand } : {}),
-    realRun: {
-      allowedTools: approved.allowedTools,
-      disallowedTools: approved.disallowedTools,
-      maxBudgetUsd: approved.caps.perActionUsd,
-      authMode: approved.authMode,
-    },
+    allowedTools: approved.allowedTools,
+    disallowedTools: approved.disallowedTools,
+    maxBudgetUsd: approved.caps.perActionUsd,
+    authMode: approved.authMode,
   });
 }

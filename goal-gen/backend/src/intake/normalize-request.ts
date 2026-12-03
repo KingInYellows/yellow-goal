@@ -9,7 +9,7 @@ const DEFAULT_MODE: RepositoryGoalRequest['mode'] = 'review-and-compile';
 const DEFAULT_REF = 'AUTO';
 const DEFAULT_PACK = 'repository-goal-packet@1';
 const DEFAULT_PERMISSION_PROFILE = 'inspect';
-const DEFAULT_ORCHESTRATION_PROFILE = 'claude-fable-opus-sonnet@1';
+const DEFAULT_ORCHESTRATION_PROFILE = 'claude-fable-opus-sonnet@2';
 
 /**
  * Flat convenience input: satisfies AC-1 of 09_IMPLEMENTATION_MILESTONE.md ("A valid request

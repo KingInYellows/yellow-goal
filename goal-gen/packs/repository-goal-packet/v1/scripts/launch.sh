@@ -74,13 +74,13 @@ esac
 
 # Lead model resolution order: explicit env override, then the packet's own resolved
 # orchestration contract (contracts/orchestration.json lead.modelId — the source of truth),
-# then the claude-fable-opus-sonnet@1 profile's documented lead as a last-resort literal.
+# then the default claude-fable-opus-sonnet@2 profile's lead as a last-resort literal.
 ORCH_CONTRACT="$PACKET_ROOT/contracts/orchestration.json"
 CONTRACT_LEAD=""
 if [ -f "$ORCH_CONTRACT" ]; then
   CONTRACT_LEAD=$(sed -n 's/.*"modelId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ORCH_CONTRACT" | head -1)
 fi
-LEAD_MODEL="${YELLOW_GOAL_LEAD_MODEL:-${CONTRACT_LEAD:-claude-fable-5}}"
+LEAD_MODEL="${YELLOW_GOAL_LEAD_MODEL:-${CONTRACT_LEAD:-claude-fable-5-1}}"
 
 # The packet directory usually lives outside the target repository's worktree (it is a sibling
 # artifact, not part of the repository it describes). When that is the case, pass --add-dir so

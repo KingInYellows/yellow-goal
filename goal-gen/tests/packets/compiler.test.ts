@@ -135,7 +135,7 @@ describe('orchestration golden test', () => {
     await rm(workDir, { recursive: true, force: true });
   });
 
-  it('06_ORCHESTRATION.md resolves exactly: lead claude-fable-5; investigation opus/opus/sonnet; implementation sonnet x3; verification opus/opus/sonnet', async () => {
+  it('06_ORCHESTRATION.md resolves the default @2 exactly: lead claude-fable-5-1; investigation opus/opus/haiku; implementation sonnet x3; verification opus/opus/haiku', async () => {
     const result = await runFullPipeline(workDir);
     const packetDirPath = (result as unknown as { packetDirPath: string }).packetDirPath;
     const orchestration = JSON.parse(await readFile(path.join(packetDirPath, 'contracts', 'orchestration.json'), 'utf8')) as {
@@ -144,21 +144,21 @@ describe('orchestration golden test', () => {
       waves: { name: string; teammates: { modelId: string }[] }[];
     };
 
-    expect(orchestration.profileId).toBe('claude-fable-opus-sonnet@1');
-    expect(orchestration.lead.modelId).toBe('claude-fable-5');
+    expect(orchestration.profileId).toBe('claude-fable-opus-sonnet@2');
+    expect(orchestration.lead.modelId).toBe('claude-fable-5-1');
 
     const byName = Object.fromEntries(orchestration.waves.map((w) => [w.name, w.teammates.map((t) => t.modelId)]));
-    expect(byName.investigation).toEqual(['claude-opus-5', 'claude-opus-5', 'claude-sonnet-5']);
-    expect(byName.implementation).toEqual(['claude-sonnet-5', 'claude-sonnet-5', 'claude-sonnet-5']);
-    expect(byName.verification).toEqual(['claude-opus-5', 'claude-opus-5', 'claude-sonnet-5']);
+    expect(byName.investigation).toEqual(['claude-opus-5-5', 'claude-opus-5-5', 'claude-haiku-5-5']);
+    expect(byName.implementation).toEqual(['claude-sonnet-5-5', 'claude-sonnet-5-5', 'claude-sonnet-5-5']);
+    expect(byName.verification).toEqual(['claude-opus-5-5', 'claude-opus-5-5', 'claude-haiku-5-5']);
   });
 
-  it('a request that selects claude-fable-opus-sonnet@2 compiles a packet bound to @2 end to end', async () => {
+  it('a request that selects the opt-in claude-fable-opus-sonnet@1 compiles a packet bound to @1 end to end', async () => {
     const fixtureCopy = path.join(workDir, 'fixture');
     await cp(FIXTURE_DIR, fixtureCopy, { recursive: true });
     const requestPath = path.join(fixtureCopy, 'request.json');
     const request = JSON.parse(await readFile(requestPath, 'utf8')) as { orchestration?: Record<string, unknown> };
-    request.orchestration = { ...request.orchestration, orchestrationProfile: 'claude-fable-opus-sonnet@2' };
+    request.orchestration = { ...request.orchestration, orchestrationProfile: 'claude-fable-opus-sonnet@1' };
     await writeFile(requestPath, JSON.stringify(request), 'utf8');
 
     const result = await runFullPipeline(path.join(workDir, 'out'), fixtureCopy);
@@ -167,16 +167,16 @@ describe('orchestration golden test', () => {
       profileId: string;
       lead: { modelId: string };
     };
-    expect(orchestration.profileId).toBe('claude-fable-opus-sonnet@2');
-    expect(orchestration.lead.modelId).toBe('claude-fable-5-1');
+    expect(orchestration.profileId).toBe('claude-fable-opus-sonnet@1');
+    expect(orchestration.lead.modelId).toBe('claude-fable-5');
 
     // The manifest's model table comes from the compiler's own profile resolution, so it proves
     // compile resolved the same profile version analysis did.
     const manifest = JSON.parse(await readFile(path.join(packetDirPath, 'MANIFEST.json'), 'utf8')) as {
       resolvedOrchestrationModels: Record<string, string>;
     };
-    expect(manifest.resolvedOrchestrationModels.lead).toBe('claude-fable-5-1');
-    expect(manifest.resolvedOrchestrationModels['evidence-mapping']).toBe('claude-haiku-5-5');
+    expect(manifest.resolvedOrchestrationModels.lead).toBe('claude-fable-5');
+    expect(manifest.resolvedOrchestrationModels['evidence-mapping']).toBe('claude-sonnet-5');
   });
 
   it('the generated master prompt proves Fable is sole lead, teammates cannot merge/push, ownership does not overlap, and every model ID is explicit', async () => {
@@ -197,11 +197,12 @@ describe('orchestration golden test', () => {
     const teammateLines = prompt.split('\n').filter((line) => /^\d+\. .+ — model `/.test(line));
     expect(teammateLines.length).toBeGreaterThanOrEqual(9); // 3 investigation + 3 implementation + 3 verification
     for (const line of teammateLines) {
-      expect(line).toMatch(/model `claude-(fable|opus|sonnet)-5`/);
+      expect(line).toMatch(/model `claude-(opus|sonnet|haiku)-5-5`/);
     }
-    expect(prompt).toContain('claude-fable-5');
-    expect(prompt).toContain('claude-opus-5');
-    expect(prompt).toContain('claude-sonnet-5');
+    expect(prompt).toContain('claude-fable-5-1');
+    expect(prompt).toContain('claude-opus-5-5');
+    expect(prompt).toContain('claude-sonnet-5-5');
+    expect(prompt).toContain('claude-haiku-5-5');
 
     // No leftover placeholders anywhere in the prompt.
     expect(prompt).not.toMatch(/\{\{[^{}]+\}\}/);
@@ -286,7 +287,7 @@ describe('compilePacket — request/bundle identity', () => {
     const original = JSON.parse(await readFile(path.join(FIXTURE_DIR, 'request.json'), 'utf8')) as {
       orchestration?: Record<string, unknown>;
     };
-    original.orchestration = { ...(original.orchestration ?? {}), orchestrationProfile: 'claude-fable-opus-sonnet@2' };
+    original.orchestration = { ...(original.orchestration ?? {}), orchestrationProfile: 'claude-fable-opus-sonnet@1' };
     await writeFile(mismatched, JSON.stringify(original));
 
     const compile = createCompilePacket({ clock: FIXED_CLOCK, packDirOverride: PACK_DIR });

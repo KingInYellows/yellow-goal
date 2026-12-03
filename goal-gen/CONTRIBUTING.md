@@ -37,9 +37,4 @@ Locked decisions live in `docs/decisions/` (MADR). Changing one is a **new super
 **M0** planner + dynamic extraction (dry-run) — *done* → **M1** single `claude -p` executor end-to-end *(release bar)* — *partial: core loop shipped; event pipeline, HTTP API, live view and the live acceptance run open* → **M2** multi-executor + dashboard + container isolation → **M3** pgvector memory. The read-only **Repository Goal Packet Compiler** (contracts, inspector, evidence ledger, pack renderer, packet validator, CLI — see `.claude/specs/packet-compiler.md`) shipped alongside M1 as a separate subsystem.
 
 ## Git / repo root
-The cleanest setup is to version the **whole `GOAL/` project** (research docs + `goal-gen/`) as one repo, so the PRD/spec cross-links to `../docs/01`–`08` keep resolving:
-```bash
-cd <GOAL project root>
-git init && git add -A && git commit -m "chore: scaffold — specs, ADRs, planner eval harness"
-```
-Then run Claude Code and `npm` commands from `goal-gen/` (its `CLAUDE.md` is the agent memory). If you ever split `goal-gen/` into a standalone repo, copy the research `docs/` along (e.g. to `docs/research/`) and fix the relative links first.
+This repo (yellow-goal) already exists with the research docs at the root `docs/`; `goal-gen/` is a subdirectory, and `npm`/Claude Code run from there (its `CLAUDE.md` is the agent memory).
