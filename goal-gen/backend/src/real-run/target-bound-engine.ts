@@ -40,6 +40,7 @@ import {
   materializeDetachedBaseCheckout,
   persistTargetBoundBundleExclusive,
   preflightTargetBoundRun,
+  TargetBoundPostConsumptionError,
   rollbackCandidateBranch,
   publishCandidateBranch,
   verifyTargetBoundPatch,
@@ -322,6 +323,26 @@ export async function runTargetBoundRun(input: TargetBoundRunInput): Promise<Tar
       ...(input.stateDir === undefined ? {} : { stateDir: input.stateDir }),
     });
   } catch (err) {
+    // The approval is already spent: report a failed consumed run, never a refusal.
+    if (err instanceof TargetBoundPostConsumptionError) {
+      return {
+        kind: 'worker-failed',
+        reason: err.stage === 'reserve-evidence' ? 'evidence-destination-refused' : 'engine-error',
+        evidence: {
+          stage: err.stage,
+          ...(err.cause instanceof RunApprovalError ? { code: err.cause.code } : {}),
+          message: errorMessage(err.cause),
+        },
+        attemptIndex: 0,
+        approvalId: err.approvalId,
+        manifestHash: err.manifestHash,
+        targetRepositoryHonored: true,
+        baseSha: err.baseSha,
+        spends: [],
+        totalCostUsd: 0,
+        attempts: [],
+      };
+    }
     if (err instanceof RunApprovalError) return refused(err, undefined);
     throw err;
   }

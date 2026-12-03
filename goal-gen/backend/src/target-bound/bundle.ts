@@ -72,6 +72,11 @@ export const TARGET_BOUND_ENGINE_SOURCES = [
   'backend/src/real-run/target-bound-engine.ts',
   'backend/src/real-run/target-bound-worker.ts',
   'backend/src/real-run/target-bound-spend-ledger.ts',
+  // Modules the worker and engine import for tool policy, failure classes and evidence paths.
+  'backend/src/executors/claude-process.ts',
+  'backend/src/executors/real-run-guards.ts',
+  'backend/src/real-run/evidence-destinations.ts',
+  'backend/src/real-run/outcome.ts',
 ] as const;
 
 export function targetBoundSourceDigest(): string {

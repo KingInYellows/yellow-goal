@@ -46,6 +46,23 @@ import {
   type TargetBoundManifestInputs,
 } from './manifest';
 
+/**
+ * A failure after the approval marker was consumed (evidence reservation or SourceCanary capture).
+ * The approval is spent, so callers must report a failed consumed run, never a pre-run refusal.
+ */
+export class TargetBoundPostConsumptionError extends Error {
+  constructor(
+    readonly stage: 'reserve-evidence' | 'source-canary',
+    readonly approvalId: string,
+    readonly manifestHash: string,
+    readonly baseSha: string,
+    override readonly cause: unknown,
+  ) {
+    super(`${stage} failed after approval consumption: ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = 'TargetBoundPostConsumptionError';
+  }
+}
+
 export interface PreflightTargetBoundRunInput extends ApprovalStateOptions {
   readonly manifestInputs: TargetBoundManifestInputs;
   readonly approvalPath: string | undefined;
@@ -97,13 +114,20 @@ export async function preflightTargetBoundRun(
     ...(input.stateDir !== undefined ? { stateDir: input.stateDir } : {}),
   });
 
-  const reservation = reserveEvidenceDestinations(manifest.evidence);
+  const postConsumption = (stage: 'reserve-evidence' | 'source-canary', err: unknown): TargetBoundPostConsumptionError =>
+    new TargetBoundPostConsumptionError(stage, verified.approvalId, verified.manifestHash, manifest.baseSha, err);
+  let reservation: ReturnType<typeof reserveEvidenceDestinations>;
+  try {
+    reservation = reserveEvidenceDestinations(manifest.evidence);
+  } catch (err) {
+    throw postConsumption('reserve-evidence', err);
+  }
   let canary: TargetSourceCanary;
   try {
     canary = captureSourceCanary(manifest.targetRepository);
   } catch (err) {
     releaseEvidenceReservation(reservation);
-    throw err;
+    throw postConsumption('source-canary', err);
   }
 
   return {

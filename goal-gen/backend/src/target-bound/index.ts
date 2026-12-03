@@ -107,6 +107,7 @@ export {
 
 export {
   preflightTargetBoundRun,
+  TargetBoundPostConsumptionError,
   type PreflightTargetBoundRunInput,
   type PreflightTargetBoundRunResult,
 } from './preflight';

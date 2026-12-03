@@ -443,6 +443,21 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
     expect(outcome.kind).toBe('verified');
   });
 
+  it('a reservation that fails after consumption is a failed consumed run, not a refusal', async () => {
+    const s = await setup({ maxAttempts: 1 });
+    await writeFile(`${s.bundleDir}.goal-gen-reserved`, 'held by another run\n', 'utf8');
+    const worker = fakeWorker([writeApp('2')]);
+    const outcome = await run(s, worker);
+    expect(outcome.kind).toBe('worker-failed');
+    if (outcome.kind !== 'worker-failed') return;
+    expect(outcome.reason).toBe('evidence-destination-refused');
+    expect(outcome.evidence).toMatchObject({ stage: 'reserve-evidence' });
+    expect(outcome.approvalId).toMatch(/\S/);
+    expect(outcome.spends).toEqual([]);
+    expect(worker.inputs).toHaveLength(0);
+    expect(refExists(s)).toBe(false);
+  });
+
   it('an existing candidate ref fails before any spawn (CANDIDATE_REF_EXISTS)', async () => {
     const s = await setup();
     git(s.targetRepo, ['update-ref', candidateRef(s), s.baseSha]);
