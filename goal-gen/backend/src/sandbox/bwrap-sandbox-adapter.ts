@@ -1098,21 +1098,36 @@ function processGroupAlive(pgid: number): boolean {
 }
 
 /**
- * Post-reap stand-in for `kill(-pgid)`: SIGKILLs each live member of bwrap's old process group by
- * PID, re-checking its start time just before the signal. A group id is reused only by a new
- * process whose PID equals it, so a live process with PID `pgid` means the id may belong to
- * someone else now and nothing is signalled (GOAL-77).
+ * Live members of bwrap's old process group after the reap, as start-time-pinned PIDs. A group id
+ * is reused only by a new process whose PID equals it, so a live process with PID `pgid` means
+ * the id may belong to someone else now: that returns `undefined` (not this sandbox's group).
  */
-function killReapedGroupMembers(pgid: number): void {
-  if (!PROC_AVAILABLE || pgid <= 0) return;
+function reapedGroupMembers(pgid: number): Array<[number, string]> | undefined {
   const members: Array<[number, string]> = [];
   for (const pid of listProcPids()) {
     const stat = readProcStat(pid);
     if (stat === undefined || stat.pgrp !== pgid || !isLiveState(stat.state)) continue;
-    if (pid === pgid) return;
+    if (pid === pgid) return undefined;
     members.push([pid, stat.start]);
   }
-  for (const [pid, start] of members) safeKillVerifiedPid(pid, start, 'SIGKILL');
+  return members;
+}
+
+/**
+ * Post-reap stand-in for `kill(-pgid)`: SIGKILLs each live member of bwrap's old process group by
+ * PID, re-checking its start time just before the signal (GOAL-77). Without /proc nothing can be
+ * verified, so nothing is signalled; the descendant tracker is inert there too, and the adapter's
+ * preflight requires Linux bubblewrap, which always has /proc.
+ */
+function killReapedGroupMembers(pgid: number): void {
+  if (!PROC_AVAILABLE || pgid <= 0) return;
+  for (const [pid, start] of reapedGroupMembers(pgid) ?? []) safeKillVerifiedPid(pid, start, 'SIGKILL');
+}
+
+/** Post-reap `processGroupAlive`: a group id reused by someone else does not count as survival. */
+function reapedGroupAlive(pgid: number): boolean {
+  if (!PROC_AVAILABLE) return processGroupAlive(pgid);
+  return (reapedGroupMembers(pgid)?.length ?? 0) > 0;
 }
 
 class SandboxDescendantTracker {
@@ -1221,7 +1236,8 @@ async function waitForSandboxGone(
   timeoutMs: number,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (processGroupAlive(bwrapPid) || tracker.sweep()) {
+  // Called only after the reap ('close'), when the group id may have been reused (GOAL-77).
+  while (reapedGroupAlive(bwrapPid) || tracker.sweep()) {
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, GROUP_POLL_MS));
   }

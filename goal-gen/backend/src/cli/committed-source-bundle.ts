@@ -451,15 +451,18 @@ export function persistCommittedSourceBundle(
           `${JSON.stringify(bundle, null, 2)}\n`,
           dir,
         );
-        persistWriteLeaf(opened.fd, `${BUNDLE_COMPLETE_MARKER}.tmp`, CAPTURE_COMPLETE_BYTES, dir);
+        // The marker is held from creation too and keeps its inode across the rename, so a
+        // COMPLETE stolen right after the rename is still restored and rolled back.
+        heldComplete = persistWriteLeafHeld(
+          opened.fd,
+          `${BUNDLE_COMPLETE_MARKER}.tmp`,
+          CAPTURE_COMPLETE_BYTES,
+          dir,
+        );
         try {
           renameSync(
             persistChildPath(opened.fd, `${BUNDLE_COMPLETE_MARKER}.tmp`, dir),
             persistChildPath(opened.fd, BUNDLE_COMPLETE_MARKER, dir),
-          );
-          heldComplete = openSync(
-            persistChildPath(opened.fd, BUNDLE_COMPLETE_MARKER, dir),
-            persistFileFlags(),
           );
         } catch (err) {
           // A marker that vanished from the dest this command created is tampering, not I/O.
