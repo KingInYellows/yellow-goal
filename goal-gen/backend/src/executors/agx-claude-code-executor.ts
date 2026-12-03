@@ -15,11 +15,11 @@ import type { AgentRun, AgentRunFailureClass, AgentRunStatus, Executor, RunConte
 import {
   activityOracle,
   classify,
+  classifyFailure,
   DEFAULT_MAX_TURNS,
   DEFAULT_WORKER_COMMAND,
   parseEnvelope,
   PROCESS_GROUP_STDOUT_MAX_BYTES,
-  type ResultEnvelope,
   spawnClaude,
   type WorkerCommand,
 } from './claude-process';
@@ -187,19 +187,6 @@ function workerEnv(): NodeJS.ProcessEnv {
   // An empty key is "no key" to the auth guard; do not hand the CLI an ambiguous empty value.
   if (env.ANTHROPIC_API_KEY === '') delete env.ANTHROPIC_API_KEY;
   return env;
-}
-
-/**
- * Why a non-successful envelope failed (AGX-R19 `worker-failed` reasons). The max-turns and
- * budget-stop subtypes are the ones the AGX-R34 probe recorded on 2.1.285
- * (`tests/spikes/permission-probe-findings.md`). Any other error envelope is `error-result` —
- * never success.
- */
-function classifyFailure(envelope: ResultEnvelope): AgentRunFailureClass {
-  if (envelope.subtype === 'error_max_turns') return 'max-turns';
-  if (envelope.subtype === 'error_max_budget_usd') return 'budget';
-  if ((envelope.permission_denials?.length ?? 0) > 0) return 'permission-denied';
-  return 'error-result';
 }
 
 export class AgxClaudeCodeExecutor implements Executor {

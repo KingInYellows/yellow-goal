@@ -68,6 +68,9 @@ export const TARGET_BOUND_ENGINE_SOURCES = [
   'backend/src/target-bound/branch-publisher.ts',
   'backend/src/target-bound/preflight.ts',
   'backend/src/target-bound/index.ts',
+  'backend/src/real-run/target-bound-engine.ts',
+  'backend/src/real-run/target-bound-worker.ts',
+  'backend/src/real-run/target-bound-spend-ledger.ts',
 ] as const;
 
 export function targetBoundSourceDigest(): string {
@@ -268,16 +271,45 @@ function writeTextExclusive(root: string, name: string, data: string): void {
   }
 }
 
-export function persistTargetBoundBundleExclusive(
+/**
+ * A bundle whose `manifest.json` and `candidate.patch` are durable but whose `COMPLETE` marker is
+ * not written yet (TBX-R27 two-phase finalization). `acceptance reproduce` rejects it as
+ * `BUNDLE_INCOMPLETE` until `complete()` runs. The bundle directory descriptor stays held until
+ * `complete()` or `close()`, so the marker lands in the directory the artifacts were written to.
+ */
+export interface PendingTargetBoundBundle {
+  readonly dir: string;
+  /** Writes `COMPLETE` (temp + rename) through the held directory descriptor, then closes it. */
+  complete(): void;
+  /** Releases the held descriptors without writing `COMPLETE`. Idempotent. */
+  close(): void;
+}
+
+/**
+ * Phase one of TBX-R27: exclusively creates `dir` through the parent descriptor and writes the
+ * patch and manifest, fsynced, without the `COMPLETE` marker.
+ */
+export function writeTargetBoundBundleArtifacts(
   dir: string,
   bundle: TargetBoundAcceptanceBundle,
   patchBytes: Buffer,
   heldParentFd?: number,
-): void {
+): PendingTargetBoundBundle {
   const resolved = path.resolve(dir);
   const parent = path.dirname(resolved);
   const ownsParent = heldParentFd === undefined;
   const parentFd = heldParentFd ?? openSync(parent, DIRECTORY_NOFOLLOW_FLAGS);
+  let dirFd: number | undefined;
+  let closed = false;
+  const close = (): void => {
+    if (closed) return;
+    closed = true;
+    try {
+      if (dirFd !== undefined) closeSync(dirFd);
+    } finally {
+      if (ownsParent) closeSync(parentFd);
+    }
+  };
   try {
     const proc = `/proc/self/fd/${parentFd}`;
     if (!ownsParent && !existsSync(proc)) {
@@ -291,26 +323,49 @@ export function persistTargetBoundBundleExclusive(
     const bundleName = path.basename(resolved);
     const created = path.join(parentPath, bundleName);
     mkdirSync(created, 0o700);
-    const dirFd = openSync(created, DIRECTORY_NOFOLLOW_FLAGS);
-    try {
-      if (typeof process.getuid === 'function' && fstatSync(dirFd).uid !== process.getuid()) {
-        throw new Error(`bundle directory ${resolved} is not owned by this user`);
-      }
-      const root = pathThroughFd(dirFd, realpathSync(resolved));
-      writeBufferExclusive(root, TARGET_BOUND_PATCH_NAME, patchBytes);
-      writeTextExclusive(root, TARGET_BOUND_MANIFEST_NAME, `${JSON.stringify(bundle, null, 2)}\n`);
-      const markerTmp = `${TARGET_BOUND_COMPLETE_MARKER}.tmp`;
-      writeTextExclusive(root, markerTmp, `${TargetBoundBundleSchemaVersion}\n`);
-      renameSync(path.join(root, markerTmp), path.join(root, TARGET_BOUND_COMPLETE_MARKER));
-      fsyncSync(dirFd);
-      assertBundleBound(parentFd, parent, bundleName, dirFd);
-    } finally {
-      closeSync(dirFd);
+    dirFd = openSync(created, DIRECTORY_NOFOLLOW_FLAGS);
+    if (typeof process.getuid === 'function' && fstatSync(dirFd).uid !== process.getuid()) {
+      throw new Error(`bundle directory ${resolved} is not owned by this user`);
     }
+    const root = pathThroughFd(dirFd, realpathSync(resolved));
+    writeBufferExclusive(root, TARGET_BOUND_PATCH_NAME, patchBytes);
+    writeTextExclusive(root, TARGET_BOUND_MANIFEST_NAME, `${JSON.stringify(bundle, null, 2)}\n`);
+    fsyncSync(dirFd);
+    assertBundleBound(parentFd, parent, bundleName, dirFd);
     fsyncSync(parentFd);
-  } finally {
-    if (ownsParent) closeSync(parentFd);
+  } catch (err) {
+    close();
+    throw err;
   }
+  const heldDirFd = dirFd;
+  const bundleName = path.basename(resolved);
+  return {
+    dir: resolved,
+    complete: () => {
+      if (closed) throw new Error(`bundle ${resolved} is already closed`);
+      try {
+        const root = pathThroughFd(heldDirFd, realpathSync(resolved));
+        const markerTmp = `${TARGET_BOUND_COMPLETE_MARKER}.tmp`;
+        writeTextExclusive(root, markerTmp, `${TargetBoundBundleSchemaVersion}\n`);
+        renameSync(path.join(root, markerTmp), path.join(root, TARGET_BOUND_COMPLETE_MARKER));
+        fsyncSync(heldDirFd);
+        assertBundleBound(parentFd, parent, bundleName, heldDirFd);
+        fsyncSync(parentFd);
+      } finally {
+        close();
+      }
+    },
+    close,
+  };
+}
+
+export function persistTargetBoundBundleExclusive(
+  dir: string,
+  bundle: TargetBoundAcceptanceBundle,
+  patchBytes: Buffer,
+  heldParentFd?: number,
+): void {
+  writeTargetBoundBundleArtifacts(dir, bundle, patchBytes, heldParentFd).complete();
 }
 
 const COMPLETE_BYTES = `${TargetBoundBundleSchemaVersion}\n`;
