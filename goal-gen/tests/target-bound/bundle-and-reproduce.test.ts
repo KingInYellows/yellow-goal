@@ -4,7 +4,7 @@
  * fresh-process `acceptance reproduce` CLI dispatch.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -35,6 +35,7 @@ import {
   extractFilteredCandidatePatch,
   materializeDetachedBaseCheckout,
   persistTargetBoundBundleExclusive,
+  writeTargetBoundBundleArtifacts,
   reproduceTargetBoundBundle,
   targetBoundImplementationRevision,
   targetBoundSourceDigest,
@@ -247,6 +248,19 @@ describe('target-bound bundle & reproduction (TBX-R20, R21)', () => {
     expect(repro.roMountsProvenance.drifted).toBe(false);
     expect(repro.candidateTree).toBe(bundle.candidateTree);
     expect(repro.candidateCommit).toBe(bundle.candidateCommit);
+  });
+
+  it('a bundle moved before COMPLETE never receives the marker (TBX-R27 step 4)', async () => {
+    const { bundle } = await import('../../backend/src/target-bound').then((m) => ({
+      bundle: m.readPersistedTargetBoundBundle(bundleDir).bundle,
+    }));
+    const pendingDir = path.join(tempDir, 'pending-bundle');
+    const pending = writeTargetBoundBundleArtifacts(pendingDir, bundle, patchBytes);
+    renameSync(pendingDir, `${pendingDir}-moved`);
+    mkdirSync(pendingDir);
+    expect(() => pending.complete()).toThrow();
+    expect(existsSync(path.join(`${pendingDir}-moved`, TARGET_BOUND_COMPLETE_MARKER))).toBe(false);
+    expect(existsSync(path.join(pendingDir, TARGET_BOUND_COMPLETE_MARKER))).toBe(false);
   });
 
   it('detects roMounts provenance drift and allows explicit allowRoMountDrift override', async () => {

@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
-import type { AgentRunStatus } from '../types';
+import type { AgentRunFailureClass, AgentRunStatus } from '../types';
 import { type GitResult, parsePorcelainPaths } from './worktree';
 
 /** SIGKILL escalation grace after SIGTERM on cancel/timeout (plan task 2.5). */
@@ -550,6 +550,19 @@ export function classify(envelope: ResultEnvelope, exitCode: number | null): Age
 function isNoise(path: string, noise: readonly string[]): boolean {
   const segments = path.split('/');
   return noise.some((n) => path === n || path.startsWith(`${n}/`) || segments.includes(n));
+}
+
+/**
+ * Why a non-successful envelope failed (AGX-R19 `worker-failed` reasons). The max-turns and
+ * budget-stop subtypes are the ones the AGX-R34 probe recorded on 2.1.285
+ * (`tests/spikes/permission-probe-findings.md`). Any other error envelope is `error-result` —
+ * never success.
+ */
+export function classifyFailure(envelope: ResultEnvelope): AgentRunFailureClass {
+  if (envelope.subtype === 'error_max_turns') return 'max-turns';
+  if (envelope.subtype === 'error_max_budget_usd') return 'budget';
+  if ((envelope.permission_denials?.length ?? 0) > 0) return 'permission-denied';
+  return 'error-result';
 }
 
 export interface OracleResult {

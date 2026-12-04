@@ -87,10 +87,12 @@ export {
   runTargetBoundReproduce,
   targetBoundImplementationRevision,
   targetBoundSourceDigest,
+  writeTargetBoundBundleArtifacts,
   type BuildTargetBoundBundleInput,
   type TargetBoundAcceptanceBundle,
   type TargetBoundAttemptRecord,
   type TargetBoundReproductionInput,
+  type PendingTargetBoundBundle,
   type TargetBoundReproductionOutput,
 } from './bundle';
 
@@ -98,12 +100,14 @@ export {
   assertCandidateRefAbsent,
   candidateRefName,
   publishCandidateBranch,
+  rollbackCandidateBranch,
   type PublishCandidateBranchInput,
   type PublishCandidateBranchResult,
 } from './branch-publisher';
 
 export {
   preflightTargetBoundRun,
+  TargetBoundPostConsumptionError,
   type PreflightTargetBoundRunInput,
   type PreflightTargetBoundRunResult,
 } from './preflight';
