@@ -3,7 +3,7 @@
  * exact TBX-R11 pre-consumption refusal order, single-use consumption, and destination reservation.
  */
 import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -175,13 +175,17 @@ function cliFlags(extra: string[] = []): string[] {
   ];
 }
 
+/** The packaged engine version: approvals are bound to it (APPROVAL_ENGINE_MISMATCH), so the
+ *  fixture follows the package instead of pinning a release. */
+const ENGINE_VERSION = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+
 function makeManifestInputs(overrides: Partial<TargetBoundManifestInputs> = {}): TargetBoundManifestInputs {
   const request = RepositoryGoalRequestSchema.parse({
     ...rawRequestSample,
     target: { repository: repoDir },
   });
   return {
-    engineVersion: '0.4.0',
+    engineVersion: ENGINE_VERSION,
     request,
     baseSha,
     milestonePrompt: 'Fix app.ts',

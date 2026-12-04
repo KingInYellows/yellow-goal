@@ -17,6 +17,7 @@ const mode = ${JSON.stringify(mode)};
 const args = process.argv.slice(2);
 const V1 = 'yellow-goal/provider-protocol/v1';
 const V2 = 'yellow-goal/provider-protocol/v2';
+const V3 = 'yellow-goal/provider-protocol/v3';
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
 const fail = (code, message, exit) => { process.stderr.write(JSON.stringify({ error: { code, message } }) + '\\n'); process.exitCode = exit; };
 const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
@@ -35,9 +36,13 @@ const v2Capabilities = () => ({
     ? capabilities.capabilities
     : ['run.cancel.os-signal', 'run.executor.agx-claude-code', ...(mode === 'v2-legacy-advertised' ? ['run.executor.claude-code'] : []), 'run.executor.stub', 'run.gate.noninteractive', 'run.stdout.jsonl', 'run.timeout'],
 });
+const v3Capabilities = () => ({
+  ...v2Capabilities(), protocolVersion: V3, supportedProtocols: [V1, V2, V3],
+  capabilities: ['run.cancel.os-signal', 'run.executor.agx-claude-code', 'run.executor.stub', 'run.gate.noninteractive', 'run.stdout.jsonl', ...(mode === 'v3-missing-target-bound' ? [] : ['run.target-bound']), 'run.timeout'],
+});
 const summaryOf = (status, reason, extra = {}) => ({ status, goalText: 'fixture', costUsd: 0, replans: 0, reextractions: 0, actions: [], reason, ...extra });
 if (args[0] === 'version') emit({ engineVersion: '0.1.0' });
-else if (args[0] === 'capabilities') emit(args.includes('v2') ? v2Capabilities() : capabilities);
+else if (args[0] === 'capabilities') emit(args.includes('v3') ? v3Capabilities() : args.includes('v2') ? v2Capabilities() : capabilities);
 else if (args[0] === 'request' && args[1] === 'create') {
   writeFileSync(args[args.indexOf('--output') + 1], '{}\\n'); emit({ requestId: 'fixture-request' });
 } else if (args[0] === 'request' && args[1] === 'validate') emit({ valid: true });
@@ -46,9 +51,12 @@ else if (args[0] === 'run') {
   const executor = flag('--executor');
   if (executor === 'claude-code') {
     if (protocol === 'v2' && mode === 'v2-legacy-accepted') emit({ spawned: 'claude' });
+    else if (protocol === 'v3' && mode === 'v3-legacy-accepted') emit({ spawned: 'claude' });
     else fail('USAGE_ERROR', 'usage', 2);
   } else if (executor === 'agx-claude-code') {
-    if (mode === 'v2-real-spawn') emit({ spawned: 'claude' });
+    if (protocol === 'v3' && args.includes('--yes') && mode !== 'v3-yes-accepted') fail('USAGE_ERROR', 'usage', 2);
+    else if (mode === 'v2-real-spawn' && protocol === 'v2') emit({ spawned: 'claude' });
+    else if (mode === 'v3-real-spawn' && protocol === 'v3') emit({ spawned: 'claude' });
     else fail('APPROVAL_MISSING', 'no approval', 1);
   } else {
     const scenario = flag('--stub-scenario') ?? 'success';
@@ -146,13 +154,17 @@ describe('installed protocol smoke negative contracts', () => {
     ['v2-parity-drift', /v2 stub run differs from the v1 stub run beyond the protocol id/],
     ['v2-real-spawn', /v2 real run without an approval must exit 1 with zero stdout bytes/],
     ['v2-legacy-accepted', /v2 --executor claude-code must exit 2 with zero stdout bytes/],
+    ['v3-missing-target-bound', /v3 capabilities mismatch/],
+    ['v3-real-spawn', /v3 run without an approval must exit 1 with zero stdout bytes/],
+    ['v3-yes-accepted', /v3 usage error expected for: .*--yes/],
+    ['v3-legacy-accepted', /v3 usage error expected for: .*--executor claude-code/],
   ])('rejects %s with the protocol contract error', async (mode, expected) => {
     const result = await runHarness(mode);
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(expected);
   });
 
-  it('accepts a conforming engine through the v1 and v2 checks', async () => {
+  it('accepts a conforming engine through the v1, v2 and v3 checks', async () => {
     const result = await runHarness('ok');
     expect(result.stderr).toBe('');
     expect(result.status).toBe(0);

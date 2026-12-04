@@ -18,7 +18,7 @@ Self-hosted GOAL generator: plain-English goal → LLM action-graph extraction �
 - Committed-source capture: `npm run cli -- acceptance capture-source <profile-id> <repo> <commit> [--json] [--bundle-dir <dir>]` and `npm run cli -- acceptance verify-candidate package-manifest-lockfile <candidate.json> --from-capture <bundle-dir> [--json] [--bundle-dir <dir>]` (VS spec layers 3d/3e; Git object reads of a pinned commit; persist selected bytes; captured-base FILE-CONTENT overlay; not live execution; not verified single-milestone execution completed)
 - Run: `npm run cli -- run <request.json> --executor stub|claude-code` (`stub` only from tests/CI)
 - Real-run approval (ADR-0020, as amended by ADR-0021): `npm run cli -- run manifest <request.json> …` (offline, zero spend) and `npm run cli -- run approve … --out <path>` (TTY-only human ceremony; never from CI or an autonomous session; not a Protocol v1 capability). Runbook: `docs/operator-real-run.md`.
-- Install gate: `bash scripts/install-smoke.sh` · Operator recipe: `npm run test:operator-recipe` (= `bash scripts/operator-committed-source-paths.sh`; ADR-0019 CI gate) · Real-run rehearsal: `npm run test:operator-recipe:real-run` (fake worker, zero spend) · Migrations: `npm run db:generate` after any `backend/src/db/schema.ts` change (the migration gate `tests/db/migrations.test.ts` fails otherwise)
+- Install gate: `bash scripts/install-smoke.sh` · Operator recipe: `npm run test:operator-recipe` (= `bash scripts/operator-committed-source-paths.sh`; ADR-0019 CI gate) · Real-run rehearsal: `npm run test:operator-recipe:real-run` (fake worker, zero spend) · Target-bound rehearsal: `npm run test:operator-recipe:target-bound` (fake worker, real bwrap verifier, zero spend) · Migrations: `npm run db:generate` after any `backend/src/db/schema.ts` change (the migration gate `tests/db/migrations.test.ts` fails otherwise)
 - Test-only zero-spend run: `npm run cli -- run <request.json> --executor stub`. The M1 runner (`npm run runner -- [--yes] "<goal>"` or `--request <file>`) is human-only: it can invoke real `claude -p`; never copy it into CI or an autonomous session. It refuses to start until the operator types a fresh challenge at a TTY, and `--yes` does not skip that (RR22).
 - Lint/format: `TBD` (not configured yet)
 Always run tests + the eval set before declaring a planner or prompt change done.
@@ -62,8 +62,19 @@ v1 = **M1: single executor (Claude Code), serial**, with ground-truth verify + r
   usage error — the legacy executor is unreachable from v2. Real spend: human-only, never from CI
   or an autonomous session; CI rehearses it with the fake worker (`npm run
   test:operator-recipe:real-run`).
+- Protocol v3 (ADR-0022; spec `plans/specs/target-bound-verified-execution.md`, TBX-R28–R31) is a
+  superset of v2: `goal-gen capabilities --json --protocol v3` adds `yellow-goal/provider-protocol/v3`
+  to `supportedProtocols` and `run.target-bound` (bare `capabilities --json` and `--protocol v2` stay
+  byte-identical). The target-bound run is `goal-gen run <request.json> --protocol v3 --executor
+  agx-claude-code <run manifest --target-bound flags> --approval <path>` (`runProviderV3Real` →
+  `runTargetBoundRun`): `run.start` carries `targetRepositoryHonored: true`, `baseSha`,
+  `maxAttempts`, `roMounts`; one `run.spend` per attempt (`attemptIndex`); `run.summary` carries
+  `candidateCommit`/`candidateBranch` on `verified` only. `--yes`, `--profile` and `--executor
+  claude-code` are usage errors under v3, and target-bound flags are usage errors under v1/v2. Real
+  spend: human-only. Runbook `docs/operator-target-bound-run.md`; CI rehearses it with an in-process
+  fake worker and the real bwrap verifier (`npm run test:operator-recipe:target-bound`).
 - The packet compiler's `ENGINE_VERSION` and packet manifest `engineVersion`
-  retain their packet-format meaning and are independent of both identities above.
+  retain their packet-format meaning and are independent of the identities above.
 
 ## Provider Protocol ownership
 
