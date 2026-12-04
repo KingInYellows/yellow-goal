@@ -288,6 +288,7 @@ function startHeldDestEmptySwapWorker(
 ): RaceHandle {
   let flipped = false;
   let flippedAt: number | undefined;
+  let late = false;
   let workerErr: unknown;
   const worker = new Worker(
     `
@@ -333,8 +334,12 @@ function startHeldDestEmptySwapWorker(
         if (extraDestFd || destHasPersistChild()) {
           try {
             renameSync(dest, aside);
+            // Persist writes COMPLETE through its held dest fd (now naming aside) and then runs its
+            // final caller-path check. COMPLETE absent from aside means that check had not run when
+            // dest moved; COMPLETE present means the move may postdate it (GOAL-76).
+            const late = existsSync(aside + '/COMPLETE');
             mkdirSync(dest);
-            parentPort.postMessage('flipped:' + Date.now());
+            parentPort.postMessage((late ? 'flipped-late:' : 'flipped:') + Date.now());
           } catch (err) {
             parentPort.postMessage(String(err));
           }
@@ -356,9 +361,10 @@ function startHeldDestEmptySwapWorker(
       resolveReady();
       return;
     }
-    if (msg.startsWith('flipped:')) {
+    if (msg.startsWith('flipped:') || msg.startsWith('flipped-late:')) {
       flipped = true;
-      flippedAt = Number(msg.slice('flipped:'.length));
+      late = msg.startsWith('flipped-late:');
+      flippedAt = Number(msg.slice(msg.indexOf(':') + 1));
       return;
     }
     workerErr = msg;
@@ -373,6 +379,7 @@ function startHeldDestEmptySwapWorker(
     readyWait,
     flipped: () => flipped,
     flippedAt: () => flippedAt,
+    late: () => late,
     err: () => workerErr,
   };
 }
@@ -384,6 +391,7 @@ function startHeldDestChildrenStealWorker(
 ): RaceHandle {
   let flipped = false;
   let flippedAt: number | undefined;
+  let late = false;
   let workerErr: unknown;
   const worker = new Worker(
     `
@@ -424,7 +432,12 @@ function startHeldDestChildrenStealWorker(
             renameSync(dest + '/blobs', stolenBlobs);
           }
           stole = true;
-          parentPort.postMessage('flipped:' + Date.now());
+          // Persist runs its final held-children check only after COMPLETE is at dest. COMPLETE
+          // absent after the steal means that check had not run yet, so persist must reject.
+          // COMPLETE present means the steal may postdate the check (GOAL-76): exerciseRace keeps
+          // such a flip when persist rejected and retries it when persist accepted.
+          const late = existsSync(dest + '/COMPLETE');
+          parentPort.postMessage((late ? 'flipped-late:' : 'flipped:') + Date.now());
         } catch (err) {
           parentPort.postMessage(String(err));
         }
@@ -448,9 +461,10 @@ function startHeldDestChildrenStealWorker(
       resolveReady();
       return;
     }
-    if (msg.startsWith('flipped:')) {
+    if (msg.startsWith('flipped:') || msg.startsWith('flipped-late:')) {
       flipped = true;
-      flippedAt = Number(msg.slice('flipped:'.length));
+      late = msg.startsWith('flipped-late:');
+      flippedAt = Number(msg.slice(msg.indexOf(':') + 1));
       return;
     }
     workerErr = msg;
@@ -465,6 +479,7 @@ function startHeldDestChildrenStealWorker(
     readyWait,
     flipped: () => flipped,
     flippedAt: () => flippedAt,
+    late: () => late,
     err: () => workerErr,
   };
 }
@@ -553,8 +568,9 @@ async function workerSettled(race: RaceHandle, timeoutMs: number): Promise<void>
 }
 
 const RACE_ATTEMPTS = 5;
-// The move-into-source worker also retries accepted flips that land after COMPLETE, which a starved
-// runner produces often, so its test gets a larger (still bounded) budget.
+// Workers that report `late()` (dest move-into-source, rename-aside, children steal) also retry
+// accepted flips that land after COMPLETE, which a starved runner produces often, so their tests
+// get a larger (still bounded) budget.
 const LATE_CLASSIFIED_RACE_ATTEMPTS = 20;
 
 /**
@@ -7031,6 +7047,7 @@ exec "$real_git" "$@"
         (worker) => {
           captureWorker = worker;
         },
+        LATE_CLASSIFIED_RACE_ATTEMPTS,
       );
       expect(captureSwap.err()).toBeUndefined();
       expect(captureSwap.flipped()).toBe(true);
@@ -7098,6 +7115,7 @@ exec "$real_git" "$@"
         (worker) => {
           overlayWorker = worker;
         },
+        LATE_CLASSIFIED_RACE_ATTEMPTS,
       );
       expect(overlaySwap.err()).toBeUndefined();
       expect(overlaySwap.flipped()).toBe(true);
@@ -7138,7 +7156,8 @@ exec "$real_git" "$@"
       await rm(honestOverlay, { recursive: true, force: true });
       await rm(work, { recursive: true, force: true });
     }
-  });
+    // Two late-classified races; see the move-into-source test for the budget.
+  }, 120_000);
 
   it('classifies a move-into-source flip by whether COMPLETE was already in dest', async () => {
     // Drives the worker without persist so each ordering is fixed: dest holding only blobs/ is a
@@ -7357,6 +7376,7 @@ exec "$real_git" "$@"
         (worker) => {
           captureWorker = worker;
         },
+        LATE_CLASSIFIED_RACE_ATTEMPTS,
       );
       expect(captureSteal.err()).toBeUndefined();
       expect(captureSteal.flipped()).toBe(true);
@@ -7431,6 +7451,7 @@ exec "$real_git" "$@"
         (worker) => {
           overlayWorker = worker;
         },
+        LATE_CLASSIFIED_RACE_ATTEMPTS,
       );
       expect(overlaySteal.err()).toBeUndefined();
       expect(overlaySteal.flipped()).toBe(true);
@@ -7476,7 +7497,8 @@ exec "$real_git" "$@"
       await rm(overlayStolenManifest, { force: true });
       await rm(overlayStolenBlobs, { recursive: true, force: true });
     }
-  });
+    // Two late-classified races; see the move-into-source test for the budget.
+  }, 120_000);
 
   it('rejects duplicate source.selected paths before reading blobs', async () => {
     const { dir, commit } = await fixtureRepo(coherentFiles);

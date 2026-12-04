@@ -433,29 +433,41 @@ export function persistCommittedSourceBundle(
           throw new ObservedFixtureError('BUNDLE_INVALID', `refusing to persist blob outside selected set: ${blob.path}`);
         }
         assertBundleBlobPath(blob.path);
-        persistBlobTree(opened.fd, blob.path, blob.contents, dir);
       }
-      persistWriteLeaf(opened.fd, BUNDLE_MANIFEST_NAME, `${JSON.stringify(bundle, null, 2)}\n`, dir);
-      const heldBlobs = openSync(
-        persistChildPath(opened.fd, BUNDLE_BLOBS_DIR, dir),
-        persistDirectoryFlags(),
-      );
+      // blobs/ and manifest.json are held from the moment they are created, not reopened by
+      // pathname later: a child stolen from dest between its write and a reopen would otherwise
+      // fail as a plain ENOENT (exit 1) and stay wherever it was moved (GOAL-76).
+      let heldBlobs: number | undefined;
       let heldManifest: number | undefined;
       let heldComplete: number | undefined;
       try {
-        heldManifest = openSync(
-          persistChildPath(opened.fd, BUNDLE_MANIFEST_NAME, dir),
-          persistFileFlags(),
+        heldBlobs = persistOpenDirChild(opened.fd, BUNDLE_BLOBS_DIR, dir);
+        for (const blob of blobs) {
+          persistBlobTree(heldBlobs, blob.path, blob.contents, dir);
+        }
+        heldManifest = persistWriteLeafHeld(
+          opened.fd,
+          BUNDLE_MANIFEST_NAME,
+          `${JSON.stringify(bundle, null, 2)}\n`,
+          dir,
         );
-        persistWriteLeaf(opened.fd, `${BUNDLE_COMPLETE_MARKER}.tmp`, CAPTURE_COMPLETE_BYTES, dir);
-        renameSync(
-          persistChildPath(opened.fd, `${BUNDLE_COMPLETE_MARKER}.tmp`, dir),
-          persistChildPath(opened.fd, BUNDLE_COMPLETE_MARKER, dir),
+        // The marker is held from creation too and keeps its inode across the rename, so a
+        // COMPLETE stolen right after the rename is still restored and rolled back.
+        heldComplete = persistWriteLeafHeld(
+          opened.fd,
+          `${BUNDLE_COMPLETE_MARKER}.tmp`,
+          CAPTURE_COMPLETE_BYTES,
+          dir,
         );
-        heldComplete = openSync(
-          persistChildPath(opened.fd, BUNDLE_COMPLETE_MARKER, dir),
-          persistFileFlags(),
-        );
+        try {
+          renameSync(
+            persistChildPath(opened.fd, `${BUNDLE_COMPLETE_MARKER}.tmp`, dir),
+            persistChildPath(opened.fd, BUNDLE_COMPLETE_MARKER, dir),
+          );
+        } catch (err) {
+          // A marker that vanished from the dest this command created is tampering, not I/O.
+          throw fsErrorCode(err) === 'ENOENT' ? emptyPersistUsage(dir) : err;
+        }
         assertPersistDestStillCallerPath(opened.fd, dir, {
           complete: heldComplete,
           manifest: heldManifest,
@@ -471,7 +483,7 @@ export function persistCommittedSourceBundle(
         if (persistDestFdStillCallerPath(opened.fd, dir)) {
           restoreMissingHeldPersistChildren(
             opened.fd,
-            { complete: heldComplete ?? -1, manifest: heldManifest ?? -1, blobs: heldBlobs },
+            { complete: heldComplete ?? -1, manifest: heldManifest ?? -1, blobs: heldBlobs ?? -1 },
             dir,
           );
         }
@@ -482,7 +494,7 @@ export function persistCommittedSourceBundle(
         closeHeldPersistChildren({
           complete: heldComplete ?? -1,
           manifest: heldManifest ?? -1,
-          blobs: heldBlobs,
+          blobs: heldBlobs ?? -1,
         });
       }
     } catch (err) {
@@ -783,6 +795,11 @@ function persistOpenDirChild(parentFd: number, name: string, dir: string): numbe
 }
 
 function persistWriteLeaf(parentFd: number, name: string, contents: Buffer | string, dir: string): void {
+  closeSync(persistWriteLeafHeld(parentFd, name, contents, dir));
+}
+
+/** Creates and writes a leaf, returning its still-open fd so the caller holds the created inode. */
+function persistWriteLeafHeld(parentFd: number, name: string, contents: Buffer | string, dir: string): number {
   const flags = persistWriteFileFlags();
   const leaf = persistChildPath(parentFd, name, dir);
   const buf = typeof contents === 'string' ? Buffer.from(contents, 'utf8') : contents;
@@ -794,17 +811,18 @@ function persistWriteLeaf(parentFd: number, name: string, contents: Buffer | str
   }
   try {
     persistWriteAll(fd, buf);
-  } finally {
+  } catch (err) {
     closeSync(fd);
+    throw err;
   }
+  return fd;
 }
 
-function persistBlobTree(destFd: number, relative: string, contents: Buffer, dir: string): void {
+function persistBlobTree(blobsFd: number, relative: string, contents: Buffer, dir: string): void {
   const parts = relative.split('/');
   const extras: number[] = [];
   try {
-    let parentFd = persistOpenDirChild(destFd, BUNDLE_BLOBS_DIR, dir);
-    extras.push(parentFd);
+    let parentFd = blobsFd;
     for (const part of parts.slice(0, -1)) {
       parentFd = persistOpenDirChild(parentFd, part, dir);
       extras.push(parentFd);
