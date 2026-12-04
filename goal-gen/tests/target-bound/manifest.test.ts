@@ -213,6 +213,21 @@ describe('target-bound manifest (TBX-R8, R9, R13)', () => {
     expectCode(() => buildTargetBoundManifest(makeInputs({ request: badRepoReq })), 'MANIFEST_INVALID');
   });
 
+  it('refuses a request that does not declare the target writable (RR21 parity)', () => {
+    const base = makeInputs().request;
+    const nonWritable = [
+      { constraints: { ...base.constraints, readOnlyTarget: true } },
+      { constraints: { ...base.constraints, allowTargetEdits: false } },
+      { constraints: undefined },
+      { orchestration: { ...base.orchestration, permissionProfile: 'inspect' } },
+      { orchestration: { ...base.orchestration, permissionProfile: undefined } },
+    ];
+    for (const patch of nonWritable) {
+      const request = RepositoryGoalRequestSchema.parse({ ...base, ...patch });
+      expectCode(() => buildTargetBoundManifest(makeInputs({ request })), 'MANIFEST_INVALID');
+    }
+  });
+
   it('validates couldDirectoryContainAllowedPaths for literal, *, and ** patterns', () => {
     expect(couldDirectoryContainAllowedPaths('src', ['src/**/foo.ts'])).toBe(true);
     expect(couldDirectoryContainAllowedPaths('src/sub', ['src/**/foo.ts'])).toBe(true);

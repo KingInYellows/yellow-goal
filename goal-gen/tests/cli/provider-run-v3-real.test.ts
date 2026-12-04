@@ -245,6 +245,19 @@ describe('provider v3 target-bound run: refusals emit no events (TBX-R11)', () =
     expect(worker.inputs).toEqual([]);
   });
 
+  it('a request that keeps the target read-only is refused before the approval is read', async () => {
+    await mintApproval();
+    await writeFile(fx.requestPath, JSON.stringify({
+      ...rawRequestSample, target: { repository: fx.repo }, constraints: { readOnlyTarget: true, allowTargetEdits: false },
+    }), 'utf8');
+    const worker = fakeWorker([2]);
+    expect(await run(worker)).toBe(1);
+    expect(out()).toBe('');
+    expect(error().error).toMatchObject({ code: 'MANIFEST_INVALID' });
+    expect(worker.inputs).toEqual([]);
+    expect(existsSync(fx.ledger)).toBe(false);
+  });
+
   it('a missing approval is refused with zero stdout bytes', async () => {
     const worker = fakeWorker([2]);
     expect(await run(worker)).toBe(1);
