@@ -325,6 +325,9 @@ export async function runTargetBoundRun(input: TargetBoundRunInput): Promise<Tar
   } catch (err) {
     // The approval is already spent: report a failed consumed run, never a refusal.
     if (err instanceof TargetBoundPostConsumptionError) {
+      // onStarted fires once right after consumption, even when the run then fails before an attempt,
+      // so a caller's stream always shows the spent approval. A hook throw cannot mask the real cause.
+      const startedError = observe(() => input.onStarted?.({ approvalId: err.approvalId, manifestHash: err.manifestHash, manifest: err.manifest }));
       return {
         kind: 'worker-failed',
         reason: err.stage === 'reserve-evidence' ? 'evidence-destination-refused' : 'engine-error',
@@ -332,6 +335,7 @@ export async function runTargetBoundRun(input: TargetBoundRunInput): Promise<Tar
           stage: err.stage,
           ...(err.cause instanceof RunApprovalError ? { code: err.cause.code } : {}),
           message: errorMessage(err.cause),
+          ...(startedError === undefined ? {} : { onStartedError: startedError }),
         },
         attemptIndex: 0,
         approvalId: err.approvalId,

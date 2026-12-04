@@ -140,6 +140,10 @@ export interface RunCommandOptions {
 export async function runRunCommand(argv: string[], options: RunCommandOptions = {}): Promise<number> {
   const invocation = parseRunInvocation(argv);
   // AGX-R24/R26: the approval-gated real run has its own module and never reaches the engines below.
+  if (invocation.mode === 'provider-v3-real') {
+    const { runProviderV3Real } = await import('./provider-run-v3-real');
+    return runProviderV3Real(invocation);
+  }
   if (invocation.mode === 'provider-v2-real') {
     const { runProviderV2Real } = await import('./provider-run-v2-real');
     return runProviderV2Real(invocation);

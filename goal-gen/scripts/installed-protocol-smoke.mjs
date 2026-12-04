@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Installed-artifact, zero-spend Provider Protocol v1 and v2 smoke (v2 real runs are refused, never spawned). */
+/** Installed-artifact, zero-spend Provider Protocol v1, v2 and v3 smoke (real runs are refused, never spawned). */
 import { execFile, spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -26,6 +26,7 @@ const requiredScenarios = ['await-cancel', 'budget-exhausted', 'failed', 'succes
 
 const V1 = 'yellow-goal/provider-protocol/v1';
 const V2 = 'yellow-goal/provider-protocol/v2';
+const V3 = 'yellow-goal/provider-protocol/v3';
 
 function assert(value, message) { if (!value) throw new Error(message); }
 
@@ -269,6 +270,34 @@ try {
   const legacy = await invoke(['run', requestPath, '--protocol', 'v2', '--executor', 'claude-code']);
   assert(legacy.code === 2 && legacy.signal === null && legacy.stdout.length === 0, 'v2 --executor claude-code must exit 2 with zero stdout bytes');
   assert(errorEnvelope(legacy.stderr, 'v2 legacy executor stderr').code === 'USAGE_ERROR', 'v2 --executor claude-code must be USAGE_ERROR');
+
+  // --- Provider Protocol v3 (TBX-R28/R29/R30). The v1 and v2 assertions above are unchanged. ---
+  const v3Capabilities = await invoke(['capabilities', '--json', '--protocol', 'v3']);
+  assert(v3Capabilities.code === 0 && v3Capabilities.stderr.length === 0, 'v3 capabilities command failed');
+  const v3 = exactlyOneJson(v3Capabilities.stdout, 'v3 capabilities stdout');
+  assert(v3.protocolVersion === V3 && v3.engineVersion === expectedVersion, 'v3 capabilities identity mismatch');
+  sameStrings(v3.supportedProtocols, [V1, V2, V3], 'v3 supportedProtocols');
+  assert(Array.isArray(v3.capabilities) && v3.capabilities.includes('run.target-bound') && v3.capabilities.includes('run.executor.agx-claude-code') && !v3.capabilities.includes('run.executor.claude-code'), 'v3 capabilities mismatch');
+
+  // The target-bound run is refused before any spawn when its approval is missing.
+  const targetBoundFlags = [
+    '--base-sha', 'a'.repeat(40), '--allowed-path', 'src/**', '--required-check', JSON.stringify({ id: 'smoke', command: 'true', cwd: '.' }),
+    '--max-turns', '8', '--per-action-usd', '0.5', '--total-usd', '1', '--auth-mode', 'subscription', '--allowed-tool', 'Edit(./src/**)',
+    '--bundle-dir', path.join(scratchRoot, 'smoke-v3-bundle'), '--spend-ledger', path.join(scratchRoot, 'smoke-v3-ledger.jsonl'),
+  ];
+  const v3Refused = await invoke(['run', requestPath, '--protocol', 'v3', '--executor', 'agx-claude-code', ...targetBoundFlags, '--approval', path.join(scratchRoot, 'missing-v3-approval.json')]);
+  assert(v3Refused.code === 1 && v3Refused.signal === null && v3Refused.stdout.length === 0, 'v3 run without an approval must exit 1 with zero stdout bytes');
+  assert(errorEnvelope(v3Refused.stderr, 'v3 run stderr').code === 'APPROVAL_MISSING', 'v3 run without an approval must be APPROVAL_MISSING');
+
+  // --yes and the legacy executor are usage errors under v3 (TBX-R30).
+  for (const args of [
+    ['run', requestPath, '--protocol', 'v3', '--executor', 'agx-claude-code', ...targetBoundFlags, '--approval', path.join(scratchRoot, 'missing-v3-approval.json'), '--yes'],
+    ['run', requestPath, '--protocol', 'v3', '--executor', 'claude-code'],
+  ]) {
+    const usage = await invoke(args);
+    assert(usage.code === 2 && usage.signal === null && usage.stdout.length === 0, `v3 usage error expected for: ${args.slice(2).join(' ')}`);
+    assert(errorEnvelope(usage.stderr, 'v3 usage stderr').code === 'USAGE_ERROR', 'v3 usage error must be USAGE_ERROR');
+  }
 } finally {
   await assertTargetUnchanged(before);
 }

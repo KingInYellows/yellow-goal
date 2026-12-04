@@ -8,6 +8,7 @@ import { requestExecutionSample } from '../contracts/support/samples';
 
 const V1 = 'yellow-goal/provider-protocol/v1';
 const V2 = 'yellow-goal/provider-protocol/v2';
+const V3 = 'yellow-goal/provider-protocol/v3';
 
 let dir: string;
 let stdout: ReturnType<typeof vi.spyOn>;
@@ -35,11 +36,11 @@ function normalize(value: unknown, key?: string): unknown {
   return value;
 }
 
-async function run(protocol: 'v1' | 'v2', argv: string[], autoConfirmDod: boolean): Promise<{ code: number; events: unknown[]; stderr: string }> {
+async function run(protocol: 'v1' | 'v2' | 'v3', argv: string[], autoConfirmDod: boolean): Promise<{ code: number; events: unknown[]; stderr: string }> {
   stdout.mockClear(); stderr.mockClear();
   const file = await requestFile(autoConfirmDod);
   const code = await main(['run', file, '--executor', 'stub', '--protocol', protocol, ...argv]);
-  const text = stdout.mock.calls.map((call: unknown[]) => String(call[0])).join('').replaceAll(protocol === 'v2' ? V2 : V1, '<PROTOCOL>');
+  const text = stdout.mock.calls.map((call: unknown[]) => String(call[0])).join('').replaceAll({ v1: V1, v2: V2, v3: V3 }[protocol], '<PROTOCOL>');
   const events = text.split('\n').filter(Boolean).map((line: string) => normalize(JSON.parse(line)));
   return { code, events, stderr: stderr.mock.calls.map((call: unknown[]) => String(call[0])).join('') };
 }
@@ -56,6 +57,9 @@ describe('provider v2 stub parity (AGX-R23)', () => {
     const v2 = await run('v2', argv, autoConfirmDod);
     expect(v2.events.length).toBeGreaterThan(0);
     expect(v2).toEqual(v1);
+    // TBX-R28: v3 is a superset, so its stub run is the same run under the v3 id.
+    const v3 = await run('v3', argv, autoConfirmDod);
+    expect(v3).toEqual(v1);
   });
 
   it('puts the v2 id, and only that, in run.start', async () => {
@@ -63,5 +67,12 @@ describe('provider v2 stub parity (AGX-R23)', () => {
     expect(await main(['run', file, '--executor', 'stub', '--protocol', 'v2'])).toBe(0);
     const first = JSON.parse(String(stdout.mock.calls[0]![0]).split('\n')[0]!) as { type: string; payload: { protocolVersion: string; executor: string; simulation: boolean } };
     expect(first).toMatchObject({ type: 'run.start', payload: { protocolVersion: V2, executor: 'stub', simulation: true } });
+  });
+
+  it('puts the v3 id in run.start of a v3 stub run (TBX-R28)', async () => {
+    const file = await requestFile(true);
+    expect(await main(['run', file, '--executor', 'stub', '--protocol', 'v3'])).toBe(0);
+    const first = JSON.parse(String(stdout.mock.calls[0]![0]).split('\n')[0]!) as { type: string; payload: { protocolVersion: string } };
+    expect(first).toMatchObject({ type: 'run.start', payload: { protocolVersion: V3, executor: 'stub', simulation: true } });
   });
 });
