@@ -447,9 +447,11 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
     const s = await setup({ maxAttempts: 1 });
     await writeFile(`${s.bundleDir}.goal-gen-reserved`, 'held by another run\n', 'utf8');
     const worker = fakeWorker([writeApp('2')]);
-    const outcome = await run(s, worker);
+    const started: string[] = [];
+    const outcome = await run(s, worker, { onStarted: (info) => started.push(info.approvalId) });
     expect(outcome.kind).toBe('worker-failed');
     if (outcome.kind !== 'worker-failed') return;
+    expect(started).toEqual([outcome.approvalId]);
     expect(outcome.reason).toBe('evidence-destination-refused');
     expect(outcome.evidence).toMatchObject({ stage: 'reserve-evidence' });
     expect(outcome.approvalId).toMatch(/\S/);

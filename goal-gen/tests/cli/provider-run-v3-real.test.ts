@@ -210,6 +210,24 @@ describe('provider v3 target-bound run: consumed outcomes (TBX-R29)', () => {
     expect(error().error).toMatchObject({ code: 'RUN_WORKER_FAILED' });
     expect(candidateRefs()).toBe('');
   });
+
+  it('a reservation that fails after consumption still streams run.start and a worker-failed run.summary', async () => {
+    const approvalId = await mintApproval();
+    await writeFile(`${fx.bundleDir}.goal-gen-reserved`, 'held by another run\n', 'utf8');
+    const worker = fakeWorker([2]);
+    expect(await run(worker)).toBe(1);
+    expect(worker.inputs).toHaveLength(0);
+    expectValidStream();
+    const list = events();
+    expect(list.map((event) => event.type)).toEqual(['run.start', 'run.summary']);
+    expect(list[0]!.payload).toMatchObject({ approvalId, baseSha: fx.baseSha, targetRepositoryHonored: true });
+    expect(list[1]!.payload).toMatchObject({
+      outcome: 'worker-failed', approvalId, reason: 'evidence-destination-refused', attemptIndex: 0,
+      evidence: { stage: 'reserve-evidence' },
+    });
+    expect(error().error).toMatchObject({ code: 'RUN_WORKER_FAILED', approvalId });
+    expect(candidateRefs()).toBe('');
+  });
 });
 
 describe('provider v3 target-bound run: refusals emit no events (TBX-R11)', () => {
