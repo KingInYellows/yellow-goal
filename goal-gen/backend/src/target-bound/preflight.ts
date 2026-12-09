@@ -57,6 +57,8 @@ export class TargetBoundPostConsumptionError extends Error {
     readonly manifestHash: string,
     readonly baseSha: string,
     override readonly cause: unknown,
+    /** The approved manifest the consumed run was bound to, so callers can report the start. */
+    readonly manifest: TargetBoundManifest,
   ) {
     super(`${stage} failed after approval consumption: ${cause instanceof Error ? cause.message : String(cause)}`);
     this.name = 'TargetBoundPostConsumptionError';
@@ -115,7 +117,7 @@ export async function preflightTargetBoundRun(
   });
 
   const postConsumption = (stage: 'reserve-evidence' | 'source-canary', err: unknown): TargetBoundPostConsumptionError =>
-    new TargetBoundPostConsumptionError(stage, verified.approvalId, verified.manifestHash, manifest.baseSha, err);
+    new TargetBoundPostConsumptionError(stage, verified.approvalId, verified.manifestHash, manifest.baseSha, err, manifest);
   let reservation: ReturnType<typeof reserveEvidenceDestinations>;
   try {
     reservation = reserveEvidenceDestinations(manifest.evidence);

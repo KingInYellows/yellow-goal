@@ -7,7 +7,7 @@
 import { parseArgs } from 'node:util';
 import type { RepositoryGoalRequest } from '../contracts/request';
 import { loadRunRequest } from '../run/request-to-run';
-import type { TargetBoundManifest, TargetBoundRequiredCheck } from '../target-bound/manifest';
+import type { TargetBoundManifest, TargetBoundManifestInputs, TargetBoundRequiredCheck } from '../target-bound/manifest';
 import { readArtifactVersion } from './artifact-version';
 import type { CommandOutput } from './commands';
 import { CliUsageError } from './errors';
@@ -150,33 +150,27 @@ export async function manifestFromFlags(
   return { manifest, manifestHash, request };
 }
 
-export async function targetBoundManifestFromFlags(
+/**
+ * Pure flag → `TargetBoundManifestInputs` mapping shared by `run manifest`/`run approve` and the
+ * Protocol v3 real run (TBX-R29), so the same flags always recompute the same manifest. `baseSha`
+ * is passed in: the manifest verbs verify it against the repository first, while the real run
+ * leaves that check to the engine's refusal order (TBX-R11).
+ */
+export function targetBoundManifestInputsFromFlags(
   values: AllManifestFlagValues,
-  positionals: string[],
-  verb: string,
-): Promise<{ manifest: TargetBoundManifest; manifestHash: string; request: RepositoryGoalRequest }> {
-  if (values.profile !== undefined) {
-    throw new CliUsageError(`${verb} cannot combine --profile with target-bound flags`);
-  }
-  if (positionals.length !== 1) {
-    throw new CliUsageError(`${verb} requires exactly one <request.json> positional argument`);
-  }
-  const request = await loadRunRequest(positionals[0]!);
+  request: RepositoryGoalRequest,
+  engineVersion: string,
+  baseSha: string,
+): TargetBoundManifestInputs {
   const optional = (flag: OptionalIntegerFlag): number | undefined => {
     const raw = values[flag];
     return raw === undefined ? undefined : integerFlag(flag, raw);
   };
-
-  const [{ buildTargetBoundManifest, computeTargetBoundManifestHash, validateTargetBoundRoMounts }, { validateTargetBoundBaseSha }] =
-    await Promise.all([import('../target-bound/manifest'), import('../target-bound/checkout')]);
-
-  const { baseSha } = validateTargetBoundBaseSha(request.target.repository, values['base-sha']);
   const requiredChecks = (values['required-check'] ?? []).map(parseRequiredCheckJson);
   const maxAttemptsRaw = values['max-attempts'];
   const maxAttempts = maxAttemptsRaw === undefined ? undefined : integerFlag('max-attempts', maxAttemptsRaw);
-
-  const manifest = buildTargetBoundManifest({
-    engineVersion: await readArtifactVersion(),
+  return {
+    engineVersion,
     request,
     baseSha,
     ...(values.prompt !== undefined ? { milestonePrompt: values.prompt } : {}),
@@ -196,7 +190,26 @@ export async function targetBoundManifestFromFlags(
     expiresInMinutes: optional('expires-in-minutes'),
     bundleDir: required(values, 'bundle-dir'),
     spendLedgerPath: required(values, 'spend-ledger'),
-  });
+  };
+}
+
+export async function targetBoundManifestFromFlags(
+  values: AllManifestFlagValues,
+  positionals: string[],
+  verb: string,
+): Promise<{ manifest: TargetBoundManifest; manifestHash: string; request: RepositoryGoalRequest }> {
+  if (values.profile !== undefined) {
+    throw new CliUsageError(`${verb} cannot combine --profile with target-bound flags`);
+  }
+  if (positionals.length !== 1) {
+    throw new CliUsageError(`${verb} requires exactly one <request.json> positional argument`);
+  }
+  const request = await loadRunRequest(positionals[0]!);
+  const [{ buildTargetBoundManifest, computeTargetBoundManifestHash, validateTargetBoundRoMounts }, { validateTargetBoundBaseSha }] =
+    await Promise.all([import('../target-bound/manifest'), import('../target-bound/checkout')]);
+
+  const { baseSha } = validateTargetBoundBaseSha(request.target.repository, values['base-sha']);
+  const manifest = buildTargetBoundManifest(targetBoundManifestInputsFromFlags(values, request, await readArtifactVersion(), baseSha));
   validateTargetBoundRoMounts(manifest.targetRepository, manifest.roMounts);
   const manifestHash = computeTargetBoundManifestHash(manifest);
   return { manifest, manifestHash, request };

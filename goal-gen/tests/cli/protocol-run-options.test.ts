@@ -31,7 +31,7 @@ describe('protocol v1 run admission', () => {
       ['request.json', '--executor', 'unknown'],
       ['request.json', '--unknown', '--executor', 'stub'],
       ['request.json', '--protocol'],
-      ['request.json', '--executor', 'stub', '--protocol', 'v3'],
+      ['request.json', '--executor', 'stub', '--protocol', 'v4'],
       ['request.json', '--executor', 'claude-code', '--protocol', 'v1'],
       ['request.json', '--executor', 'stub', '--timeout-ms', '1'],
       ['request.json', '--executor', 'stub', '--protocol', 'v1', '--stub-scenario', 'unknown'],
@@ -88,5 +88,54 @@ describe('protocol v1 run admission', () => {
     ])('usage error: %s', (_name, argv) => {
       expect(() => parseRunInvocation(argv)).toThrow(CliUsageError);
     });
+  });
+});
+
+describe('protocol v3 target-bound run admission (TBX-R28/R29/R30)', () => {
+  const real = ['request.json', '--protocol', 'v3', '--executor', 'agx-claude-code'];
+  const sha = 'a'.repeat(40);
+  const manifest = [
+    '--base-sha', sha, '--allowed-path', 'src/**', '--required-check', '{"id":"t","command":"node t.mjs","cwd":"."}',
+    '--max-attempts', '2', '--max-turns', '8', '--per-action-usd', '0.5', '--total-usd', '1', '--auth-mode', 'subscription',
+    '--allowed-tool', 'Edit(./src/**)', '--bundle-dir', '/tmp/b', '--spend-ledger', '/tmp/l.jsonl',
+  ];
+  it('selects provider-v3-real for --protocol v3 --executor agx-claude-code with --approval', () => {
+    const parsed = parseRunInvocation([...real, ...manifest, '--approval', '/tmp/a.json']);
+    expect(parsed).toMatchObject({ mode: 'provider-v3-real', requestPath: 'request.json', executor: 'agx-claude-code', approvalPath: '/tmp/a.json' });
+    if (parsed.mode !== 'provider-v3-real') throw new Error('unreachable');
+    expect(parsed.manifestFlags).toMatchObject({
+      'target-bound': true, 'base-sha': sha, 'allowed-path': ['src/**'], 'max-attempts': '2', 'bundle-dir': '/tmp/b',
+    });
+    for (const key of ['approval', 'yes', 'protocol', 'executor']) expect(parsed.manifestFlags).not.toHaveProperty(key);
+  });
+  it('accepts an explicit --target-bound and keeps the same parse', () => {
+    const parsed = parseRunInvocation([...real, '--target-bound', ...manifest, '--approval', 'a']);
+    expect(parsed.mode).toBe('provider-v3-real');
+  });
+  it('accepts protocol v3 stub runs like v1/v2 (TBX-R28 superset)', () => {
+    expect(parseRunInvocation(['request.json', '--executor', 'stub', '--protocol', 'v3'])).toMatchObject({ mode: 'provider-stub', protocol: 'v3', scenario: 'success' });
+  });
+  it.each([
+    ['--yes on a v3 run', [...real, ...manifest, '--approval', 'a', '--yes']],
+    ['-y on a v3 run', [...real, ...manifest, '--approval', 'a', '-y']],
+    ['--stub-scenario', [...real, ...manifest, '--approval', 'a', '--stub-scenario', 'success']],
+    ['--timeout-ms', [...real, ...manifest, '--approval', 'a', '--timeout-ms', '5']],
+    ['--allow-guardrail-override', [...real, ...manifest, '--approval', 'a', '--allow-guardrail-override']],
+    ['missing --approval', [...real, ...manifest]],
+    ['missing --base-sha', [...real, ...manifest.slice(2), '--approval', 'a']],
+    ['--profile under v3', [...real, ...manifest, '--profile', 'config-repair@2', '--approval', 'a']],
+    ['legacy claude-code under v3', ['request.json', '--protocol', 'v3', '--executor', 'claude-code', ...manifest, '--approval', 'a']],
+    ['legacy claude-code under v3 without flags', ['request.json', '--protocol', 'v3', '--executor', 'claude-code']],
+    ['target-bound flag on a v2 real run', ['request.json', '--protocol', 'v2', '--executor', 'agx-claude-code', '--profile', 'config-repair@2', '--base-sha', sha, '--approval', 'a']],
+    ['--target-bound on a v2 real run', ['request.json', '--protocol', 'v2', '--executor', 'agx-claude-code', '--target-bound', '--approval', 'a']],
+    ['target-bound flag on a v3 stub run', ['request.json', '--protocol', 'v3', '--executor', 'stub', '--base-sha', sha]],
+    ['target-bound flag on a legacy run', ['request.json', '--executor', 'stub', '--allowed-path', 'src/**']],
+  ])('usage error: %s', (_name, argv) => {
+    expect(() => parseRunInvocation(argv)).toThrow(CliUsageError);
+  });
+  it('the legacy executor message names the protocol and the approved alternative (TBX-R30)', () => {
+    expect(() => parseRunInvocation(['request.json', '--protocol', 'v3', '--executor', 'claude-code'])).toThrow(
+      'provider protocol v3 does not support --executor claude-code; use agx-claude-code with an approval',
+    );
   });
 });

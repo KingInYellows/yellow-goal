@@ -29,7 +29,7 @@ backend/src/          # M1 core: planner/ extractors/ executors/ orchestrator/ d
                       # compiler: contracts/ intake/ inspection/ evidence/ research/
                       #           analysis/ packs/ packets/ providers/ cli/
 bin/goal-gen.mjs      # installed-package entry (tsx shim, ADR-0016) — same contract as `npm run cli --`
-scripts/              # install-smoke.sh + operator-committed-source-paths.sh + operator-real-run-recipe.sh (CI gates)
+scripts/              # install-smoke.sh + operator-{committed-source-paths,real-run-recipe,target-bound-recipe}.sh (CI gates)
 schemas/ · policies/  # vendored JSON Schemas (+ corrections log) and permission policies
 packs/                # repository-goal-packet/v1 pack assets (templates, prompts, scripts)
 frontend/src/         # (future) components/ pages/ lib/
@@ -78,7 +78,7 @@ tests/                # unit + contracts/ + fixtures/ (incl. injection) + integr
 - Run: `npm run cli -- run <request.json> --executor stub|claude-code` (RR11–RR20). `stub` is zero-spend and the only executor tests/CI may use. `claude-code` is real spend — never from CI or an autonomous session.
 - Real-run approval (ADR-0020, as amended by ADR-0021; spec `plans/specs/approval-gated-real-execution.md`): `npm run cli -- run manifest <request.json> --profile <id>[@<version>] --max-turns <n> --per-action-usd <usd> --total-usd <usd> --auth-mode subscription|api-key --allowed-tool <tool>… --bundle-dir <dir> --spend-ledger <file> [--json]` (offline, zero spend, deterministic `manifestHash`; the evidence destinations are approved with the manifest, AGX-R8a) and `npm run cli -- run approve <same flags> --out <path>` (mints a single-use `run-approval/v1` only after the operator types the fresh random challenge it shows at a TTY; refuses non-TTY with `APPROVAL_TTY_REQUIRED`). Not Protocol v1 capabilities. `run approve` is human-only — never from CI or an autonomous session. Runbook: `docs/operator-real-run.md`. The real run itself is `npm run cli -- run <request.json> --protocol v2 --executor agx-claude-code <same flags> --approval <path>` (real spend — human-only, never from CI or an autonomous session; `--yes` is rejected). Tests drive the engine (`backend/src/real-run/`, `runRealRun`) in-process or through `tests/harness/real-run-harness.ts` with the fake worker.
 - Target-bound manifest, approval & reproduction (GOAL-69): `npm run cli -- run manifest <request.json> --target-bound --base-sha <40-hex-sha> --allowed-path <glob>… --required-check '<json {"id","command","cwd"}>'… [--prompt <text>] [--ro-mount <relpath>…] [--max-attempts <1..3>] --max-turns <n> --per-action-usd <usd> --total-usd <usd> --auth-mode subscription|api-key --allowed-tool <tool>… --bundle-dir <dir> --spend-ledger <file> [--json]` and `npm run cli -- run approve <same flags> --out <path>` (mints `yellow-goal/run-approval/v1` wrapping `yellow-goal/target-bound-manifest/v1` over an uncapped sanitized `/dev/tty` challenge; human-only). Target-bound bundles replay offline via `npm run cli -- acceptance reproduce <bundle-dir> --approval <approval.json> [--allow-ro-mount-drift] [--json]`.
-- Target-bound engine (GOAL-70, TBX-R22–R27): `runTargetBoundRun` in `backend/src/real-run/target-bound-engine.ts` runs the bounded repair loop (`maxAttempts` 1..3) with the sandboxed worker (`target-bound-worker.ts`) and the multi-attempt ledger (`target-bound-spend-ledger.ts`); not wired to a CLI verb until Protocol v3 (Shell 05). Tests drive it in-process with a fake worker (`tests/real-run/target-bound-engine.test.ts`). A `vitest` required check needs `--configLoader runner` when `node_modules` is a `roMount` (`tests/spikes/sandbox-probe-findings.md` §7).
+- Target-bound engine (GOAL-70, TBX-R22–R27): `runTargetBoundRun` in `backend/src/real-run/target-bound-engine.ts` runs the bounded repair loop (`maxAttempts` 1..3) with the sandboxed worker (`target-bound-worker.ts`) and the multi-attempt ledger (`target-bound-spend-ledger.ts`); the CLI reaches it only through Protocol v3 (`backend/src/cli/provider-run-v3-real.ts`, GOAL-71). Tests drive it in-process with a fake worker (`tests/real-run/target-bound-engine.test.ts`). A `vitest` required check needs `--configLoader runner` when `node_modules` is a `roMount` (`tests/spikes/sandbox-probe-findings.md` §7).
 - Install gate: `bash scripts/install-smoke.sh` (packs the tarball, installs it in a scratch dir, drives the `goal-gen` bin as a process — safe locally)
 - Operator recipe: `npm run test:operator-recipe` (= `bash scripts/operator-committed-source-paths.sh`; ADR-0019 CI gate; documented Path A / Path B fences plus Pack→Install state analog; temporary fixtures only)
 - Migrations: `npm run db:generate` after any `backend/src/db/schema.ts` change (writes the SQL + journal + snapshot that `tests/db/migrations.test.ts` replays) · `npm run db:migrate`
@@ -88,7 +88,7 @@ tests/                # unit + contracts/ + fixtures/ (incl. injection) + integr
 ## Process contract & CI (ADR-0016 install story; ADR-0019 CI job inventory)
 - The engine is consumed **as a process**, never imported: `npm pack` tarball → `goal-gen` bin. Consumers (the yellow-plugins bridge) parse **JSON stdout**, structured command-failure stderr `{"error":{"code","message"}}`, and exit codes **0 = success, 2 = `USAGE_ERROR`, 1 = other command failures**. The explicit exception is a schema-invalid `request validate`: it is a domain result with exit 1, one stdout object `{path,valid:false,errors}`, and empty stderr. Keep every verb on that contract (`backend/src/cli/index.ts`).
 - `tsx` and `zod` are **runtime** dependencies because the packed artifact ships TypeScript source loaded through `bin/goal-gen.mjs` — do not move them to `devDependencies`.
-- CI (`../.github/workflows/ci.yml`, GitHub-hosted `ubuntu-latest`, Node 22.22.x): job `engine` = merge-policy fixtures (`python3 -B ../scripts/test_merge_ready.py`) → typecheck → test → eval; job `install-smoke` = `scripts/install-smoke.sh`; job `operator-recipe` = `scripts/operator-committed-source-paths.sh` then `scripts/operator-real-run-recipe.sh` (the real-run runbook rehearsal against the fake worker; zero spend). `npm test` includes only `tests/**/*.test.ts`; anything touching a live resource uses the `*.probe.ts` suffix (`tests/integration/runner.probe.ts`) and must stay outside that glob — **CI must never execute a real agent**.
+- CI (`../.github/workflows/ci.yml`, GitHub-hosted `ubuntu-latest`, Node 22.22.x): job `engine` = merge-policy fixtures (`python3 -B ../scripts/test_merge_ready.py`) → typecheck → test → eval; job `install-smoke` = `scripts/install-smoke.sh`; job `operator-recipe` = `scripts/operator-committed-source-paths.sh`, `scripts/operator-real-run-recipe.sh` (the real-run runbook rehearsal against the fake worker), then `scripts/operator-target-bound-recipe.sh` (the target-bound runbook rehearsal: in-process fake worker, real bwrap verifier; `scripts/ci-install-bubblewrap.sh` installs bwrap first). All zero spend. `npm test` includes only `tests/**/*.test.ts`; anything touching a live resource uses the `*.probe.ts` suffix (`tests/integration/runner.probe.ts`) and must stay outside that glob — **CI must never execute a real agent**.
 - Releases (`../.github/workflows/release.yml`): an annotated `v*` tag (`git tag -a vX.Y.Z -m vX.Y.Z`) that matches `package.json` version and peels to `HEAD` re-runs those gates and attaches `goal-gen-<ver>.tgz` as a GitHub Release asset (unmetered; never `actions/upload-artifact`). Packing runs with `GH_TOKEN` absent; the token is scoped only to idempotent Release publication, which verifies asset SHA-256 before publishing a draft. To recover an existing tag after a partial publish, dispatch Release from `main` with `-f tag=vX.Y.Z -f commit=<expected-40-character-commit>`; the workflow checks out that immutable tag, verifies the expected peeled commit, and never retags it. Consumers pin that URL. Do not cut a tag from an autonomous session.
 - Gates that fail on drift: `tests/contracts/compat.test.ts` (zod ↔ vendored JSON Schema — change both together) and `tests/db/migrations.test.ts` (journal SQL vs `schema.ts` on embedded PGlite — run `npm run db:generate`). PGlite boots slowly in parallel workers, hence the 30s vitest timeouts; they bound hangs, not pace the suite.
 - The verb surface is specified in `plans/specs/request-to-run-pipeline.md` (RR-ids). `run` and `version` are dispatched in `backend/src/cli/index.ts`. `run --executor claude-code` is a real-spend entry point; `stub` is the zero-spend deterministic engine for tests.
@@ -116,8 +116,19 @@ tests/                # unit + contracts/ + fixtures/ (incl. injection) + integr
   usage error — the legacy executor is unreachable from v2. Real spend: human-only, never from CI
   or an autonomous session; CI rehearses it with the fake worker (`npm run
   test:operator-recipe:real-run`).
+- Protocol v3 (ADR-0022; spec `plans/specs/target-bound-verified-execution.md`, TBX-R28–R31) is a
+  superset of v2: `goal-gen capabilities --json --protocol v3` adds `yellow-goal/provider-protocol/v3`
+  to `supportedProtocols` and `run.target-bound` (bare `capabilities --json` and `--protocol v2` stay
+  byte-identical). The target-bound run is `goal-gen run <request.json> --protocol v3 --executor
+  agx-claude-code <run manifest --target-bound flags> --approval <path>` (`runProviderV3Real` →
+  `runTargetBoundRun`): `run.start` carries `targetRepositoryHonored: true`, `baseSha`,
+  `maxAttempts`, `roMounts`; one `run.spend` per attempt (`attemptIndex`); `run.summary` carries
+  `candidateCommit`/`candidateBranch` on `verified` only. `--yes`, `--profile` and `--executor
+  claude-code` are usage errors under v3, and target-bound flags are usage errors under v1/v2. Real
+  spend: human-only. Runbook `docs/operator-target-bound-run.md`; CI rehearses it with an in-process
+  fake worker and the real bwrap verifier (`npm run test:operator-recipe:target-bound`).
 - The packet compiler's `ENGINE_VERSION` and packet manifest `engineVersion`
-  retain their packet-format meaning and are independent of both identities above.
+  retain their packet-format meaning and are independent of the identities above.
 
 ## Provider Protocol ownership
 
@@ -125,8 +136,8 @@ tests/                # unit + contracts/ + fixtures/ (incl. injection) + integr
 the installed stdio consumer contract, independently of the PRD's M1/v1 scope.
 Preserve the canonical request and run-event/v1; advertise v1 only after all
 acceptance gates pass. Protocol v1 admits stub execution only; real execution is Protocol v2 behind
-approval (ADR-0020, as amended by ADR-0021, see above). HTTP, remote
-gates, persistence, live providers and target-repository execution remain
+approval (ADR-0020, as amended by ADR-0021, see above), and target-repository execution is
+Protocol v3 only (ADR-0022, see above). HTTP, remote gates, persistence and live providers remain
 separate work. Read the owning specification before changing protocol code.
 
 ## Host

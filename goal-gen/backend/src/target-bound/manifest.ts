@@ -21,6 +21,7 @@ import { canonicalJson } from '../packs/canonical-json';
 import { sha256Hex } from '../packets/checksums';
 import { isSandboxPreflightProof } from '../sandbox/types';
 import { RunApprovalError } from '../cli/errors';
+import { permissionProfileAllowsTargetWrite } from '../intake/permission-profiles';
 import { isSameOrInside, RUN_APPROVAL_MAX_EXPIRY_MINUTES } from '../cli/run-manifest';
 
 export const TargetBoundManifestSchemaVersion = 'yellow-goal/target-bound-manifest/v1' as const;
@@ -497,7 +498,36 @@ function canonicalDestination(flag: string, raw: string | undefined): string | u
   }
 }
 
+/**
+ * A target-bound run writes a candidate branch into `target.repository`, so the request must declare
+ * the target writable, exactly as an executable request-to-run does (RR21): explicit
+ * `constraints.allowTargetEdits: true`, no `readOnlyTarget: true`, and a permission profile that
+ * permits target writes. Checked while the manifest is computed, so `run manifest`, `run approve`
+ * and the v3 run all refuse before an approval is minted or read.
+ */
+export function assertTargetBoundRequestWritable(request: RepositoryGoalRequest): void {
+  const constraints = request.constraints;
+  if (constraints?.readOnlyTarget === true || constraints?.allowTargetEdits !== true) {
+    throw new RunApprovalError(
+      'MANIFEST_INVALID',
+      "request constraints do not declare the target writable: a target-bound run requires 'constraints.allowTargetEdits: true' and no 'readOnlyTarget: true'",
+      { field: 'constraints' },
+    );
+  }
+  const profile = request.orchestration?.permissionProfile;
+  if (profile === undefined || !permissionProfileAllowsTargetWrite(profile)) {
+    throw new RunApprovalError(
+      'MANIFEST_INVALID',
+      profile === undefined
+        ? "request has no 'orchestration.permissionProfile': a target-bound run requires a profile that permits target writes (e.g. 'implement')"
+        : `permission profile '${profile}' forbids target writes and cannot be used for a target-bound run`,
+      { field: 'orchestration.permissionProfile' },
+    );
+  }
+}
+
 export function buildTargetBoundManifest(inputs: TargetBoundManifestInputs): TargetBoundManifest {
+  assertTargetBoundRequestWritable(inputs.request);
   const targetRepository = resolveCanonicalTargetRepository(inputs.request.target.repository);
   const milestonePrompt = inputs.milestonePrompt ?? inputs.request.intent.goal;
   const requiredChecks = normalizeRequiredChecks(inputs.requiredChecks);

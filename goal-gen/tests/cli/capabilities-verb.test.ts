@@ -78,7 +78,47 @@ describe('capabilities verb (PP-01)', () => {
     expect(result.engineVersion).toBe(await artifactVersion());
   });
 
-  it.each([['v3'], ['']])('rejects unsupported --protocol %j with exit 2', async (value) => {
+  it('--protocol v3 advertises v1, v2 and v3 plus run.target-bound, never the legacy executor (TBX-R28)', async () => {
+    expect(await main(['capabilities', '--json', '--protocol', 'v3'])).toBe(0);
+    expect(err()).toBe('');
+    const result = JSON.parse(out()) as Record<string, unknown> & { capabilities: string[] };
+    expect(result.protocolVersion).toBe('yellow-goal/provider-protocol/v3');
+    expect(result.supportedProtocols).toEqual([
+      'yellow-goal/provider-protocol/v1', 'yellow-goal/provider-protocol/v2', 'yellow-goal/provider-protocol/v3',
+    ]);
+    expect(result.capabilities).toEqual([
+      'run.cancel.os-signal', 'run.executor.agx-claude-code', 'run.executor.stub',
+      'run.gate.noninteractive', 'run.stdout.jsonl', 'run.target-bound', 'run.timeout',
+    ]);
+    expect(result.capabilities).not.toContain('run.executor.claude-code');
+    expect(result.schemaVersion).toBe(ProviderCapabilitiesSchemaVersion);
+    expect(result.engineVersion).toBe(await artifactVersion());
+    // Apart from the protocol identity and the added capability, v3 discovery equals v2.
+    stdout.mockClear();
+    expect(await main(['capabilities', '--json', '--protocol', 'v2'])).toBe(0);
+    const v2 = JSON.parse(out()) as Record<string, unknown> & { capabilities: string[] };
+    const strip = ({ protocolVersion: _p, supportedProtocols: _s, capabilities: _c, ...rest }: Record<string, unknown>) => rest;
+    expect(strip(result)).toEqual(strip(v2));
+    expect(result.capabilities.filter((c) => c !== 'run.target-bound')).toEqual(v2.capabilities);
+  });
+
+  it('--protocol v2 output is byte-identical to the pinned v2 object (TBX-R28)', async () => {
+    expect(await main(['capabilities', '--json', '--protocol', 'v2'])).toBe(0);
+    expect(out()).toBe(`${JSON.stringify({
+      schemaVersion: ProviderCapabilitiesSchemaVersion,
+      engineVersion: await artifactVersion(),
+      requestSchemaVersion: RepositoryGoalRequestSchemaVersion,
+      runEventSchemaVersion: RunEventSchemaVersion,
+      operations: ['capabilities', 'request.create', 'request.validate', 'run', 'version'],
+      stubScenarios: ProviderStubScenarios,
+      limits: { maxEventBytes: PROTOCOL_STDOUT_MAX_EVENT_BYTES, maxQueuedBytes: PROTOCOL_STDOUT_MAX_QUEUED_BYTES, writerFinalizationTimeoutMs: PROTOCOL_STDOUT_FINALIZE_MS },
+      protocolVersion: 'yellow-goal/provider-protocol/v2',
+      supportedProtocols: ['yellow-goal/provider-protocol/v1', 'yellow-goal/provider-protocol/v2'],
+      capabilities: ['run.cancel.os-signal', 'run.executor.agx-claude-code', 'run.executor.stub', 'run.gate.noninteractive', 'run.stdout.jsonl', 'run.timeout'],
+    })}\n`);
+  });
+
+  it.each([['v4'], ['']])('rejects unsupported --protocol %j with exit 2', async (value) => {
     expect(await main(['capabilities', '--protocol', value])).toBe(2);
     expect(out()).toBe('');
     expect(JSON.parse(err())).toMatchObject({ error: { code: 'USAGE_ERROR' } });
