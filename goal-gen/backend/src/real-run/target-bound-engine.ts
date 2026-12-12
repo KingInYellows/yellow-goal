@@ -504,7 +504,14 @@ async function runConsumed(
       // attempt's approved budget, fails closed (and is still ledgered) before any verification.
       if (exitClass === 'success' && run.costUsd === undefined) exitClass = 'cost-unmetered';
       else if (exitClass === 'success' && run.costUsd !== undefined && run.costUsd > budgetUsd) exitClass = 'budget';
-      if (exitClass !== 'success' && TARGET_BOUND_NOT_SPAWNED.has(run.failureClass ?? 'error-result')) {
+      // A spawn error alone is ambiguous. Only a pre-launch refusal with no conflicting
+      // worker observations can suppress the spend event and ledger entry (TBX-R24).
+      const preLaunch = (run.spawned === false && run.failureClass === 'spawn-error') ||
+        TARGET_BOUND_NOT_SPAWNED.has(run.failureClass ?? 'error-result');
+      if (
+        exitClass !== 'success' && run.status === 'failed' && preLaunch &&
+        run.exitCode === undefined && run.costUsd === undefined && run.turns === undefined && run.durationMs === undefined
+      ) {
         return failed(exitClass, { stage: 'worker', ...workerEvidence, spawned: false });
       }
 
@@ -623,6 +630,14 @@ async function runConsumed(
     if (last === undefined) {
       // Unreachable while maxAttempts >= 1: the first attempt always runs or returns.
       return failed('engine-error', { stage: 'loop', message: 'no attempt was judged' });
+    }
+
+    // No more attempts. Surface delayed I/O errors before writing a bundle or publishing a ref.
+    const closeError = observe(() => ledger.close());
+    if (closeError !== undefined) {
+      return failed('evidence-write-failed', {
+        stage: 'ledger-close', code: 'EVIDENCE_WRITE_FAILED', path: manifest.evidence.spendLedgerPath, message: closeError,
+      });
     }
 
     const accepted = last.verification.accepted;
@@ -781,6 +796,8 @@ async function runConsumed(
     clearTimeout(wallClock);
     input.signal?.removeEventListener('abort', onCallerAbort);
     for (const sig of TERMINATION_SIGNALS) process.off(sig, onCallerAbort);
+    // Idempotent after the loop. On early failure, preserve the original cause and spend.
+    observe(() => ledger.close());
     releaseEvidenceReservation(reservation);
     await dropCheckout();
   }

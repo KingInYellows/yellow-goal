@@ -7,11 +7,12 @@
  * every failure path.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as ledgers from '../../backend/src/real-run/target-bound-spend-ledger';
 import { mintTargetBoundApprovalRecord, writeFileExclusive } from '../../backend/src/cli/run-approval';
 import { RepositoryGoalRequestSchema } from '../../backend/src/contracts/request';
 import {
@@ -198,6 +199,18 @@ function reservationsLeft(s: Setup): string[] {
   return readdirSync(s.tempDir).filter((name) => name.endsWith('.goal-gen-reserved'));
 }
 
+/** Look for the actual ledger, independently of descriptor numbers reused by other operations. */
+function ledgerOpen(s: Setup): boolean {
+  return readdirSync('/proc/self/fd').some((fd) => {
+    try {
+      return readlinkSync(`/proc/self/fd/${fd}`) === s.spendLedgerPath;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+  });
+}
+
 describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
   it('single attempt: verified, publishes a non-force candidate ref and leaves HEAD, index and worktree alone', async () => {
     const s = await setup({ maxAttempts: 1 });
@@ -254,6 +267,7 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
         await writeFile(path.join(checkout, 'stray.txt'), 'stray\n', 'utf8');
       }),
       async (input) => {
+        expect(ledgerOpen(s)).toBe(true);
         // The previous attempt's allowed change is present; its out-of-scope residue is not (TBX-R22).
         seen.push(await readFile(path.join(input.checkoutPath, 'src', 'app.ts'), 'utf8'));
         expect(existsSync(path.join(input.checkoutPath, 'stray.txt'))).toBe(false);
@@ -264,6 +278,7 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
 
     expect(outcome.kind).toBe('verified');
     if (outcome.kind !== 'verified') return;
+    expect(ledgerOpen(s)).toBe(false);
     expect(seen).toEqual(['export const v = 3;\n']);
     expect(worker.inputs).toHaveLength(2);
     const repairPrompt = worker.inputs[1]!.prompt;
@@ -362,6 +377,93 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
     expect(reservationsLeft(s)).toEqual([]);
   });
 
+  it('a runtime sandbox refusal consumes the approval but never meters an unstarted worker', async () => {
+    const s = await setup();
+    const spends: TargetBoundSpend[] = [];
+    const worker = fakeWorker([() => ({
+      status: 'failed', failureClass: 'spawn-error', spawned: false, stderr: 'sandbox-unavailable',
+      costUsd: undefined, turns: undefined, durationMs: undefined,
+    })]);
+    const result = await run(s, worker, { onSpend: (spend) => spends.push(spend) });
+    expect(result).toMatchObject({
+      kind: 'worker-failed', reason: 'spawn-error', evidence: { spawned: false }, spends: [], attemptIndex: 1,
+    });
+    expect(spends).toEqual([]);
+    expect(existsSync(s.spendLedgerPath)).toBe(false);
+    expect(reservationsLeft(s)).toEqual([]);
+    expect(await run(s, worker)).toMatchObject({ kind: 'refused', code: 'APPROVAL_CONSUMED' });
+    expect(worker.inputs).toHaveLength(1);
+  });
+
+  it.each(['unavailable', 'uncertain', 'threw'] as const)('a repair that is %s accounts only for possible spawns', async (mode) => {
+    const s = await setup();
+    const spends: TargetBoundSpend[] = [];
+    const worker = fakeWorker([writeApp('3'), () => {
+      if (mode === 'threw') throw new Error('worker disconnected');
+      return {
+        status: 'failed', failureClass: 'spawn-error', costUsd: undefined, turns: undefined, durationMs: undefined,
+        ...(mode === 'unavailable' ? { spawned: false as const } : {}),
+      };
+    }]);
+    const outcome = await run(s, worker, { onSpend: (spend) => spends.push(spend) });
+    expect(outcome).toMatchObject({ kind: 'worker-failed', attemptIndex: 2, totalCostUsd: 0.1, spends });
+    const expected = [
+      { attemptIndex: 1, costUsd: 0.1, exitClass: 'success' },
+      ...(mode === 'unavailable' ? [] : [
+        { attemptIndex: 2, costUsd: null, turns: null, exitClass: mode === 'threw' ? 'engine-error' : 'spawn-error' },
+      ]),
+    ];
+    expect(spends).toMatchObject(expected);
+    expect(ledger(s)).toMatchObject(expected);
+    expect(ledgerOpen(s)).toBe(false);
+    expect(worker.inputs).toHaveLength(2);
+    expect(refExists(s)).toBe(false);
+    expect(reservationsLeft(s)).toEqual([]);
+  });
+
+  it('closes the held ledger and reservations even when the spend observer throws', async () => {
+    const s = await setup();
+    const result = await run(s, fakeWorker([writeApp('2')]), { onSpend: () => { throw new Error('observer failed'); } });
+    expect(result).toMatchObject({ kind: 'worker-failed', reason: 'engine-error', evidence: { stage: 'onSpend' } });
+    expect(ledger(s)).toMatchObject([{ costUsd: 0.1 }]);
+    expect(ledgerOpen(s)).toBe(false);
+    expect(reservationsLeft(s)).toEqual([]);
+  });
+
+  it('a close failure retains accounting and stops before publication', async () => {
+    const s = await setup();
+    const open = ledgers.openTargetBoundSpendLedger;
+    const spy = vi.spyOn(ledgers, 'openTargetBoundSpendLedger').mockImplementationOnce((file) => {
+      const ledger = open(file);
+      const close = ledger.close;
+      vi.spyOn(ledger, 'close').mockImplementationOnce(() => { close(); throw new Error('delayed I/O failure'); });
+      return ledger;
+    });
+    try {
+      const result = await run(s, fakeWorker([writeApp('2')]));
+      expect(result).toMatchObject({
+        kind: 'worker-failed', reason: 'evidence-write-failed', evidence: { stage: 'ledger-close' },
+        spends: [{ attemptIndex: 1, costUsd: 0.1 }],
+      });
+      expect(ledgerOpen(s)).toBe(false);
+      expect(existsSync(s.bundleDir)).toBe(false);
+      expect(refExists(s)).toBe(false);
+      expect(reservationsLeft(s)).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a contradictory pre-launch flag cannot hide unmetered success', async () => {
+    const s = await setup();
+    const result = await run(s, fakeWorker([() => ({
+      status: 'succeeded', spawned: false, failureClass: 'spawn-error',
+      costUsd: undefined, turns: undefined, durationMs: undefined,
+    })]));
+    expect(result).toMatchObject({ kind: 'worker-failed', reason: 'cost-unmetered' });
+    expect(ledger(s)).toMatchObject([{ exitClass: 'cost-unmetered', costUsd: null }]);
+  });
+
   it('a succeeded result without a cost is unmetered and fails closed', async () => {
     const s = await setup({ maxAttempts: 1 });
     const worker = fakeWorker([async (input) => {
@@ -407,6 +509,8 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
     expect(outcome.kind).toBe('worker-failed');
     if (outcome.kind !== 'worker-failed') return;
     expect(outcome.reason).toBe('cancel');
+    expect(ledger(s)).toMatchObject([{ exitClass: 'cancel', costUsd: 0.05 }]);
+    expect(ledgerOpen(s)).toBe(false);
     expect(worker.inputs).toHaveLength(1);
     expect(existsSync(checkoutPath)).toBe(false);
     expect(reservationsLeft(s)).toEqual([]);
