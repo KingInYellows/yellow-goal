@@ -3,7 +3,7 @@
  * spawn's outcome; none for a refusal. The ledger is created exclusively and never follows or
  * appends to an existing path.
  */
-import { existsSync, lstatSync } from 'node:fs';
+import { existsSync, fstatSync, fsyncSync, lstatSync } from 'node:fs';
 import { mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -21,6 +21,11 @@ import {
   stubCleanCredentials,
   type Fixture,
 } from './support';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, fsyncSync: vi.fn(fs.fsyncSync) };
+});
 
 let fx: Fixture;
 
@@ -111,6 +116,30 @@ describe('createSpendLedger', () => {
     startedAt: '2026-09-29T00:00:00.000Z',
     endedAt: '2026-09-29T00:00:00.000Z',
   };
+
+  it.each([true, false])('closes the file and only its own parent (borrowed parent: %s)', async (borrowed) => {
+    const reservation = borrowed
+      ? reserveEvidenceDestinations({ bundleDir: fx.bundleDir, spendLedgerPath: fx.ledgerPath })
+      : undefined;
+    try {
+      const parent = reservation && reservationParentFd(reservation, fx.ledgerPath);
+      const sync = vi.mocked(fsyncSync).mockClear();
+      await createSpendLedger(fx.ledgerPath, entry, parent);
+      expect(sync).toHaveBeenCalledTimes(2);
+      const fileFd = sync.mock.calls[0]![0];
+      const parentFd = sync.mock.calls[1]![0];
+      expect(() => fstatSync(fileFd)).toThrow(/EBADF/);
+      if (borrowed) {
+        expect(parentFd).toBe(parent);
+        expect(fstatSync(parentFd).isDirectory()).toBe(true);
+      } else {
+        expect(() => fstatSync(parentFd)).toThrow(/EBADF/);
+      }
+      expect(ledgerEntries(fx)).toEqual([entry]);
+    } finally {
+      if (reservation) releaseEvidenceReservation(reservation);
+    }
+  });
 
   it('refuses an existing file and a symlink instead of appending or following', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'goal-gen-ledger-unit-'));

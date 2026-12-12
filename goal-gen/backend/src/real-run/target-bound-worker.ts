@@ -62,6 +62,8 @@ export interface TargetBoundWorkerInput {
 export interface TargetBoundWorkerRun {
   readonly status: AgentRunStatus;
   readonly failureClass?: AgentRunFailureClass;
+  /** Internal proof of a pre-spawn refusal. Absent when the worker may have run. */
+  readonly spawned?: false;
   /** Absent when the worker reported no cost; never defaulted to 0 (AGX-R12). */
   readonly costUsd?: number;
   readonly turns?: number;
@@ -151,6 +153,7 @@ export function createSandboxedClaudeWorker(
       const refuse = (stderr: string, failureClass: AgentRunFailureClass): TargetBoundWorkerRun => ({
         status: 'failed',
         failureClass,
+        spawned: false,
         stderr: `${stderr} (nothing spawned)`,
         startedAt,
         endedAt: new Date().toISOString(),
@@ -176,6 +179,15 @@ export function createSandboxedClaudeWorker(
       const common = { startedAt, endedAt, ...(res.exitCode === null ? {} : { exitCode: res.exitCode }) };
       if (res.processGroupSurvived) {
         return { ...common, status: 'failed', failureClass: 'worker-not-terminated', stderr: `${res.stderr}\n[worker] process group still present after SIGKILL`.trim() };
+      }
+      // Bwrap returns sandbox-unavailable only from its pre-spawn preflight. Keep the existing
+      // wire failure class, but never suppress metering when the result also suggests execution.
+      if (
+        res.killReason === 'sandbox-unavailable' && res.exitCode === null && res.signal === null &&
+        res.stdout === '' && !res.stdoutTruncated && !res.stderrTruncated &&
+        res.spawnErrorMessage === undefined && res.sandboxErrorMessage === undefined
+      ) {
+        return refuse(`[worker] sandbox-unavailable: ${res.stderr}`, 'spawn-error');
       }
       switch (res.killReason) {
         case 'cancel':

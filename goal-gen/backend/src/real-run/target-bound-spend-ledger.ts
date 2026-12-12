@@ -4,14 +4,12 @@
  * run can spawn up to `maxAttempts` workers, so the first entry creates the file exclusively and
  * later entries append to that same file.
  *
- * Every write goes through the reservation's held parent descriptor. The first write records the
- * file's device and inode; an append opens `O_APPEND|O_NOFOLLOW` and refuses unless it reached the
- * same inode, so a file swapped in at the path between attempts is never written.
+ * Keep the original O_APPEND descriptor open for the run so its inode cannot be recycled. Check
+ * each subsequent append against the name through the held parent, without opening a replacement.
  */
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, openSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
-import path from 'node:path';
-import { O_NOFOLLOW_FLAG } from '../cli/fd-path';
+import { closeSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, writeSync } from 'node:fs';
 import type { SpendExitClass } from './outcome';
+import { createLedgerFile, ledgerTarget } from './spend-ledger';
 
 export const TargetBoundSpendLedgerSchemaVersion = 'yellow-goal/target-bound-spend/v1' as const;
 
@@ -34,6 +32,8 @@ export interface TargetBoundSpendLedger {
   readonly path: string;
   /** Appends one entry (the first creates the file). Throws the raw errno error on failure. */
   append(entry: TargetBoundSpendLedgerEntry, heldParentFd: number): void;
+  /** Release the original ledger file. The reservation owns the parent. */
+  close(): void;
   /** Entries written so far. */
   readonly entries: readonly TargetBoundSpendLedgerEntry[];
 }
@@ -48,68 +48,49 @@ function writeAll(fd: number, data: Buffer): void {
 }
 
 export function openTargetBoundSpendLedger(ledgerPath: string): TargetBoundSpendLedger {
-  const parent = path.dirname(ledgerPath);
   const entries: TargetBoundSpendLedgerEntry[] = [];
-  let identity: { dev: number; ino: number } | undefined;
+  let fd: number | undefined;
+  let closed = false;
 
   return {
     path: ledgerPath,
     entries,
+    close(): void {
+      if (closed) return;
+      closed = true;
+      if (fd !== undefined) closeSync(fd);
+    },
     append(entry: TargetBoundSpendLedgerEntry, heldParentFd: number): void {
-      const proc = `/proc/self/fd/${heldParentFd}`;
-      if (!existsSync(proc)) throw new Error(`ledger parent ${parent} cannot be written through its held descriptor`);
-      const held = realpathSync(proc);
-      if (held !== parent) throw new Error(`ledger parent ${parent} now resolves to ${held}`);
-      const target = path.join(proc, path.basename(ledgerPath));
-      const data = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
-      if (identity === undefined) {
-        const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG, 0o600);
+      if (closed) throw new Error('spend ledger is closed');
+      const data = `${JSON.stringify(entry)}\n`;
+      if (fd === undefined) {
+        fd = createLedgerFile(ledgerPath, data, heldParentFd);
+      } else {
+        // lstat refuses symlinks even to the original file, and cannot block on a replacement FIFO.
+        const named = lstatSync(ledgerTarget(ledgerPath, heldParentFd), { bigint: true });
+        const held = fstatSync(fd, { bigint: true });
+        if (!named.isFile() || named.dev !== held.dev || named.ino !== held.ino) {
+          throw new Error(`spend ledger ${ledgerPath} was replaced after its first entry`);
+        }
+        const size = Number(held.size);
+        if (!Number.isSafeInteger(size)) throw new Error('spend ledger is too large to roll back a partial append');
         try {
-          fchmodSync(fd, 0o600);
-          writeAll(fd, data);
+          writeAll(fd, Buffer.from(data, 'utf8'));
           fsyncSync(fd);
-          const st = fstatSync(fd);
-          identity = { dev: st.dev, ino: st.ino };
         } catch (err) {
-          closeSync(fd);
+          // Never leave a partial JSON line: cut the file back to its pre-append length.
           try {
-            unlinkSync(target);
+            ftruncateSync(fd, size);
+            fsyncSync(fd);
           } catch (cleanupErr) {
-            throw new Error(`write to ${ledgerPath} failed and the partial file could not be removed`, {
+            throw new Error(`append to ${ledgerPath} failed and the partial line could not be removed`, {
               cause: new AggregateError([err, cleanupErr]),
             });
           }
           throw err;
         }
-        closeSync(fd);
-      } else {
-        // O_NONBLOCK: a FIFO swapped in at the path fails the open (ENXIO) instead of blocking it.
-        const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_APPEND | O_NOFOLLOW_FLAG | (fsConstants.O_NONBLOCK ?? 0));
-        try {
-          const st = fstatSync(fd);
-          if (!st.isFile() || st.dev !== identity.dev || st.ino !== identity.ino) {
-            throw new Error(`spend ledger ${ledgerPath} was replaced after its first entry`);
-          }
-          try {
-            writeAll(fd, data);
-            fsyncSync(fd);
-          } catch (err) {
-            // Never leave a partial JSON line: cut the file back to its pre-append length.
-            try {
-              ftruncateSync(fd, st.size);
-              fsyncSync(fd);
-            } catch (cleanupErr) {
-              throw new Error(`append to ${ledgerPath} failed and the partial line could not be removed`, {
-                cause: new AggregateError([err, cleanupErr]),
-              });
-            }
-            throw err;
-          }
-        } finally {
-          closeSync(fd);
-        }
+        fsyncSync(heldParentFd);
       }
-      fsyncSync(heldParentFd);
       entries.push(entry);
     },
   };

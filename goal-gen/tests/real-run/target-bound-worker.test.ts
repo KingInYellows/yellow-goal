@@ -138,6 +138,33 @@ describe('createSandboxedClaudeWorker', () => {
     expect(sandbox.calls).toHaveLength(0);
   });
 
+  it('marks runtime sandbox preflight failure as unspawned without introducing a new failure class', async () => {
+    const sandbox = recordingSandbox({ killReason: 'sandbox-unavailable', exitCode: null, stderr: 'user namespaces unavailable' });
+    const run = await createSandboxedClaudeWorker(manifest(), sandbox, { env: { HOME: homeWithCredentials() } }).run(attempt);
+    expect(run).toMatchObject({ status: 'failed', failureClass: 'spawn-error', spawned: false });
+    expect(run.stderr).toContain('sandbox-unavailable');
+    expect(run.costUsd).toBeUndefined();
+  });
+
+  it.each<[string, Partial<SandboxResult>]>([
+    ['a generic spawn error', { killReason: 'spawn-error' }],
+    ['a sandbox error', { killReason: 'sandbox-error' }],
+    ['an exit code', { exitCode: 1 }],
+    ['a signal', { signal: 'SIGKILL' }],
+    ['output', { stdout: 'partial' }],
+    ['discarded output', { stdoutTruncated: true }],
+    ['discarded diagnostics', { stderrTruncated: true }],
+    ['a spawn error message', { spawnErrorMessage: 'launch failed' }],
+    ['a sandbox error message', { sandboxErrorMessage: 'missing exit status' }],
+    ['a surviving group', { processGroupSurvived: true }],
+  ])('keeps the attempt metered when the sandbox reports %s', async (_name, fields) => {
+    const sandbox = recordingSandbox({ killReason: 'sandbox-unavailable', exitCode: null, ...fields });
+    const run = await createSandboxedClaudeWorker(manifest(), sandbox, { env: { HOME: homeWithCredentials() } }).run(attempt);
+    expect(run.status).toBe('failed');
+    expect(run.spawned).toBeUndefined();
+    expect(run.costUsd).toBeUndefined();
+  });
+
   it.each([
     ['permission denial on a success envelope', { stdout: envelope({ permission_denials: [{ tool_name: 'Bash' }] }) }, 'permission-denied'],
     ['missing cost', { stdout: envelope({ total_cost_usd: undefined }) }, 'cost-unmetered'],
