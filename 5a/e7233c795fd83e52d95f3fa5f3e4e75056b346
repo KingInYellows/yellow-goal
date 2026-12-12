@@ -1,0 +1,21 @@
+goal-gen/backend/src/sandbox/bwrap-sandbox-adapter.ts
+  s_363ea21e68a6b0::t_b2bd54a2b51be8 1081-1093,1168,1333-1338,1479
+goal-gen/tests/sandbox/bwrap-sandbox.test.ts
+  s_363ea21e68a6b0::t_0f507d29bb9752 304-341
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5ae7233c795fd83e52d95f3fa5f3e4e75056b346",
+  "prompts": {},
+  "sessions": {
+    "s_363ea21e68a6b0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26b7b-97c3-7fd3-a123-ceb8fb99f895",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "KingInYellow18 <145942014+KingInYellow18@users.noreply.github.com>"
+    }
+  }
+}
