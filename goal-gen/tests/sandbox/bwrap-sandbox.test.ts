@@ -15,7 +15,7 @@ import {
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RUN_APPROVAL_ERROR_CODES, RunApprovalError } from '../../backend/src/cli/errors';
 import {
   assertSandboxAvailable,
@@ -26,6 +26,24 @@ import {
   BwrapSandboxAdapter,
   isSandboxPreflightProof,
 } from '../../backend/src/sandbox';
+
+const proc = vi.hoisted(() => ({
+  list: undefined as (() => string[]) | undefined,
+  stat: undefined as ((pid: number) => string) | undefined,
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...fs,
+    readdirSync: (...args: Parameters<typeof fs.readdirSync>) =>
+      proc.list && args[0] === '/proc' ? proc.list() : fs.readdirSync(...args),
+    readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+      const match = typeof args[0] === 'string' && /^\/proc\/(\d+)\/stat$/.exec(args[0]);
+      return proc.stat && match ? proc.stat(Number(match[1])) : fs.readFileSync(...args);
+    },
+  };
+});
 
 const packageRoot = path.resolve(__dirname, '..', '..');
 const sandboxSrcDir = path.join(packageRoot, 'backend', 'src', 'sandbox');
@@ -256,6 +274,99 @@ process.exit(1);
 // setsid(1) binary, which macOS and other non-Linux hosts lack.
 const HAS_PROC = existsSync('/proc/self/stat');
 const HAS_SETSID = spawnSync('/bin/sh', ['-c', 'command -v setsid'], { stdio: 'ignore' }).status === 0;
+
+describe.skipIf(!HAS_PROC)('BwrapSandboxAdapter teardown inspection (GOAL-78)', () => {
+  afterEach(() => {
+    proc.list = proc.stat = undefined;
+    vi.restoreAllMocks();
+  });
+
+  function stub() {
+    const checkout = makeTempDir('goal-gen-bwrap-proc-');
+    const bwrapBinary = path.join(checkout, 'stub-bwrap');
+    writeExecutableScript(bwrapBinary, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "bubblewrap 0.9.0"; exit 0; fi
+echo '{"exit-code":0}' >&3
+`);
+    return { checkout, adapter: new BwrapSandboxAdapter({ bwrapBinary, groupGoneTimeoutMs: 40 }) };
+  }
+
+  it('refuses preflight when even a zero-exit probe cannot be confirmed gone', async () => {
+    const { adapter } = stub();
+    proc.list = () => { throw Object.assign(new Error('unavailable'), { code: 'EIO' }); };
+    expect(await adapter.preflight()).toMatchObject({
+      ok: false,
+      code: 'SANDBOX_UNAVAILABLE',
+      diagnostics: { probeExitCode: 0, probeStderr: expect.stringContaining('teardown') },
+    });
+  });
+
+  it.each([
+    ['readdir error', true],
+    ['transient readdir error', false],
+    ['unreadable tracked PID', true],
+    ['missing /proc mount', true],
+    ['inaccessible stat', true],
+    ['malformed stat', true],
+    ['vanished unrelated PID', false],
+    ['reused leader', false],
+    ['changed start time', true],
+  ] as const)('%s', async (scenario, uncertain) => {
+    const { adapter, checkout } = stub();
+    const preflight = await adapter.preflight();
+    expect(preflight.ok).toBe(true);
+    vi.spyOn(adapter, 'preflight').mockResolvedValue(preflight);
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+    const member = 9_000_001;
+    const other = 9_000_002;
+    let leader: number;
+    let scans = 0;
+    let memberReads = 0;
+    proc.list = () => {
+      scans++;
+      if (scenario === 'readdir error' || (scenario === 'transient readdir error' && scans <= 3)) {
+        throw Object.assign(new Error('unavailable'), { code: 'EIO' });
+      }
+      if (scenario === 'transient readdir error') return [String(process.pid)];
+      // Pin a member on the startup snapshot. Subsequent scans miss the PID and direct
+      // rechecks of that known identity fail, so an empty group cannot prove cleanup.
+      if (scenario === 'unreadable tracked PID') {
+        return (scans === 1 ? [process.pid, leader, member] : [process.pid]).map(String);
+      }
+      if (scenario === 'missing /proc mount') return [];
+      const pids = [process.pid];
+      if (scenario !== 'vanished unrelated PID') pids.push(member);
+      if (scenario === 'reused leader') pids.push(leader);
+      return [...pids, other].map(String);
+    };
+    proc.stat = (pid) => {
+      // The first read pins the spawned bwrap PID. A reused leader has a different start.
+      if (leader === undefined) leader = pid;
+      if (pid === other) {
+        if (scenario === 'malformed stat') return 'truncated';
+        const code = scenario === 'inaccessible stat' ? 'EACCES' : 'ENOENT';
+        throw Object.assign(new Error(code), { code });
+      }
+      const group = pid === process.pid ? 1 : leader;
+      if (scenario === 'unreadable tracked PID' && pid === member && scans > 1) {
+        throw Object.assign(new Error('unreadable'), { code: 'EIO' });
+      }
+      let start = 1;
+      if (scenario === 'reused leader' && pid === leader && scans > 0) start = 2;
+      if (scenario === 'changed start time' && pid === member) start = ++memberReads;
+      return `${pid} (proc) S 1 ${group} ${'0 '.repeat(16)}${start} 0`;
+    };
+    const result = await adapter.runVerifier(
+      { checkoutPath: checkout, roMounts: [] },
+      { command: 'check', args: [], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.killReason).toBe(uncertain ? 'sandbox-error' : 'none');
+    expect(result.processGroupSurvived).toBe(uncertain ? true : undefined);
+    expect(kill).not.toHaveBeenCalled();
+    if (scenario === 'transient readdir error') expect(scans).toBeGreaterThan(3);
+  });
+});
 
 describe('BwrapSandboxAdapter SIGKILL escalation after bwrap exit (GOAL-75)', () => {
   it.skipIf(!HAS_PROC || !HAS_SETSID)('does not signal the reaped bwrap PID or its group id when the hard kill fires after bwrap exits', async () => {
