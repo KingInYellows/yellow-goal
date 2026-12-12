@@ -1,0 +1,21 @@
+goal-gen/tests/cli/provider-run-v3-real.test.ts
+  s_363ea21e68a6b0::t_88e92718a2a6ce 304-320
+goal-gen/backend/src/cli/provider-run-v3-real.ts
+  s_363ea21e68a6b0::t_06c99461154bce 180-181,331-333
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "de311a7c310877adeb9026ea5776d102dd4d991c",
+  "prompts": {},
+  "sessions": {
+    "s_363ea21e68a6b0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26b7b-97c3-7fd3-a123-ceb8fb99f895",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "KingInYellow18 <145942014+KingInYellow18@users.noreply.github.com>"
+    }
+  }
+}
