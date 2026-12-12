@@ -178,7 +178,7 @@ export function createSandboxedClaudeWorker(
       const endedAt = new Date().toISOString();
       const common = { startedAt, endedAt, ...(res.exitCode === null ? {} : { exitCode: res.exitCode }) };
       if (res.processGroupSurvived) {
-        return { ...common, status: 'failed', failureClass: 'worker-not-terminated', stderr: `${res.stderr}\n[worker] process group still present after SIGKILL`.trim() };
+        return { ...common, status: 'failed', failureClass: 'worker-not-terminated', stderr: `${res.stderr}\n[worker] could not confirm sandbox teardown`.trim() };
       }
       // Bwrap returns sandbox-unavailable only from its pre-spawn preflight. Keep the existing
       // wire failure class, but never suppress metering when the result also suggests execution.

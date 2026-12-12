@@ -181,6 +181,15 @@ describe('createSandboxedClaudeWorker', () => {
     expect(run.failureClass).toBe(failureClass);
   });
 
+  it('reports uncertain teardown without claiming a surviving process was observed', async () => {
+    const sandbox = recordingSandbox({ killReason: 'sandbox-error', processGroupSurvived: true, exitCode: 0 });
+    const run = await createSandboxedClaudeWorker(manifest(), sandbox, { env: { HOME: homeWithCredentials() } }).run(attempt);
+    expect(run).toMatchObject({ status: 'failed', failureClass: 'worker-not-terminated' });
+    expect(run.stderr).toContain('could not confirm sandbox teardown');
+    expect(run.spawned).toBeUndefined();
+    expect(run.costUsd).toBeUndefined();
+  });
+
   it('reports a cancel as cancelled', async () => {
     const sandbox = recordingSandbox({ killReason: 'cancel', exitCode: null });
     const run = await createSandboxedClaudeWorker(manifest(), sandbox, { env: { HOME: homeWithCredentials() } }).run(attempt);
