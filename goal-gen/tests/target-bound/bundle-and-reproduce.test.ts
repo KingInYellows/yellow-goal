@@ -31,10 +31,14 @@ import {
   TargetBoundBundleSchemaVersion,
   buildTargetBoundBundle,
   buildTargetBoundManifest,
+  candidateRefName,
+  captureSourceCanary,
   computeTargetBoundManifestHash,
   extractFilteredCandidatePatch,
   materializeDetachedBaseCheckout,
   persistTargetBoundBundleExclusive,
+  publishCandidateBranch,
+  readPersistedTargetBoundBundle,
   writeTargetBoundBundleArtifacts,
   reproduceTargetBoundBundle,
   targetBoundImplementationRevision,
@@ -107,6 +111,7 @@ let bundleDir: string;
 let approvalId: string;
 let manifestHash: string;
 let patchBytes: Buffer;
+let verification: Awaited<ReturnType<typeof verifyTargetBoundPatch>>;
 
 beforeEach(async () => {
   tempDir = realpathSync(await mkdtemp(path.join(tmpdir(), 'goal-gen-tbx-bundle-')));
@@ -191,6 +196,7 @@ beforeEach(async () => {
       timeoutMs: 10_000,
     });
     expect(verif.accepted).toBe(true);
+    verification = verif;
 
     const bundle = buildTargetBoundBundle({
       engineVersion: '0.4.0',
@@ -248,6 +254,28 @@ describe('target-bound bundle & reproduction (TBX-R20, R21)', () => {
     expect(repro.roMountsProvenance.drifted).toBe(false);
     expect(repro.candidateTree).toBe(bundle.candidateTree);
     expect(repro.candidateCommit).toBe(bundle.candidateCommit);
+  });
+
+  it('refuses fresh-process replay after ref publication even with matching accepted artifacts', async () => {
+    const { bundle } = readPersistedTargetBoundBundle(bundleDir);
+    const ref = candidateRefName(approvalId);
+    renameSync(bundleDir, path.join(tempDir, 'original'));
+    const pending = writeTargetBoundBundleArtifacts(bundleDir, { ...bundle, candidateBranch: ref }, patchBytes);
+    try {
+      await publishCandidateBranch({
+        targetRepository: targetRepo, baseSha, runId: approvalId, candidatePatch: patchBytes,
+        expectedCandidateCommit: bundle.candidateCommit, verification, canary: captureSourceCanary(targetRepo),
+      });
+    } finally {
+      pending.close(); // Simulate losing the process before COMPLETE, with durable artifacts.
+    }
+    expect(bundle.decision.accepted).toBe(true);
+    expect(runGit(targetRepo, ['rev-parse', ref])).toBe(bundle.candidateCommit);
+    const replay = spawnCliReproduce([bundleDir, '--approval', approvalPath, '--json']);
+    expect(replay.status).toBe(1);
+    expect(replay.stdout).toBe('');
+    expect(JSON.parse(replay.stderr)).toMatchObject({ error: { code: 'BUNDLE_INCOMPLETE' } });
+    expect(runGit(targetRepo, ['rev-parse', ref])).toBe(bundle.candidateCommit);
   });
 
   it('a bundle moved before COMPLETE never receives the marker (TBX-R27 step 4)', async () => {

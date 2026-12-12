@@ -436,7 +436,7 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
     controller.abort();
     const worker = fakeWorker([writeApp('2')]);
     const refusedOutcome = await run(s, worker, { signal: controller.signal });
-    expect(refusedOutcome).toMatchObject({ kind: 'refused', code: 'RUN_CANCELLED' });
+    expect(refusedOutcome).toMatchObject({ kind: 'refused', code: 'RUN_CANCELLED', approvalId: s.approvalId });
     expect(worker.inputs).toHaveLength(0);
 
     const outcome = await run(s, worker);
@@ -509,6 +509,30 @@ describe('target-bound engine: fake-worker repair loop (TBX-R22–R27)', () => {
     await expect(reproduceTargetBoundBundle({ bundleDir: s.bundleDir, approvalPath: s.approvalPath, sandbox: mockSandbox() })).rejects.toMatchObject({
       code: 'BUNDLE_INCOMPLETE',
     });
+  });
+
+  it('never reports a candidate when finalization and rollback both fail', async () => {
+    const s = await setup({ maxAttempts: 1 });
+    const ref = candidateRef(s);
+    const outcome = await run(s, fakeWorker([writeApp('2')]), {
+      onCandidatePublished: ({ candidateCommit }) => {
+        // A concurrent move means compare-and-delete must leave the new value alone.
+        git(s.targetRepo, ['update-ref', ref, s.baseSha, candidateCommit]);
+        throw new Error('interrupted before COMPLETE');
+      },
+    });
+    expect(outcome).toMatchObject({
+      kind: 'worker-failed', reason: 'evidence-destination-refused',
+      evidence: { bundleComplete: false, candidateRefRolledBack: false, leftoverCandidateRef: ref },
+    });
+    expect(outcome).not.toHaveProperty('candidateCommit');
+    expect(outcome).not.toHaveProperty('candidateBranch');
+    expect(git(s.targetRepo, ['rev-parse', ref])).toBe(s.baseSha);
+    expect(existsSync(path.join(s.bundleDir, TARGET_BOUND_COMPLETE_MARKER))).toBe(false);
+    await expect(reproduceTargetBoundBundle({
+      bundleDir: s.bundleDir, approvalPath: s.approvalPath, sandbox: mockSandbox(),
+    })).rejects.toMatchObject({ code: 'BUNDLE_INCOMPLETE' });
+    expect(reservationsLeft(s)).toEqual([]);
   });
 
   it('a cancel that lands while the candidate is being published rolls the ref back and never reports verified', async () => {

@@ -72,6 +72,8 @@ export interface PreflightTargetBoundRunInput extends ApprovalStateOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
   readonly clock?: () => Date;
+  /** The engine may identify subsequent refusals only after verification has succeeded. */
+  readonly onApprovalVerified?: (approvalId: string) => void;
 }
 
 export interface PreflightTargetBoundRunResult {
@@ -97,6 +99,7 @@ export async function preflightTargetBoundRun(
     ...(input.stateDir !== undefined ? { stateDir: input.stateDir } : {}),
   });
 
+  input.onApprovalVerified?.(verified.approvalId);
   assertAuthModeMatchesEnv(manifest.authMode, input.env ?? process.env);
 
   const preflightProof = await assertSandboxAvailable(input.sandbox);

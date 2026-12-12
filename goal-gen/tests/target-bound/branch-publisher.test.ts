@@ -290,6 +290,23 @@ describe('non-force local candidate branch publisher (TBX-R27)', () => {
     expect(check.status).toBe(1);
   });
 
+  it('leaves an interrupted publication for inspection and refuses to adopt the ref on retry', async () => {
+    const runId = 'interrupted';
+    const input = {
+      targetRepository: targetRepo, baseSha, runId, candidatePatch, expectedCandidateCommit, verification,
+      canary: captureSourceCanary(targetRepo),
+    };
+    await expect(publishCandidateBranch(input, {
+      onAfterUpdateRef: () => { throw new Error('interrupted after update-ref'); },
+    })).rejects.toThrow('interrupted after update-ref');
+    const ref = candidateRefName(runId);
+    expect(runGit(targetRepo, ['rev-parse', ref])).toBe(expectedCandidateCommit);
+    expect(runGit(targetRepo, ['rev-parse', `${ref}^`])).toBe(baseSha);
+    await expect(publishCandidateBranch(input)).rejects.toMatchObject({ code: 'CANDIDATE_REF_EXISTS' });
+    expect(runGit(targetRepo, ['rev-parse', ref])).toBe(expectedCandidateCommit);
+    expect(runGit(targetRepo, ['rev-parse', 'HEAD'])).toBe(headSha);
+  });
+
   it('rejects a forged/cloned verification object or mismatched candidatePatch even when accepted=true', async () => {
     const canary = captureSourceCanary(targetRepo);
     const clonedVerification: TargetBoundVerificationResult = {
