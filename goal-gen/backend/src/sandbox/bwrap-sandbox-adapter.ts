@@ -1078,6 +1078,19 @@ class SandboxDescendantTracker {
     }
   }
 
+  /** The status fd can identify a child between snapshots. Pin it only while its relationship
+   * to the unreaped monitor is verifiable. A late PID alone may already belong to someone else. */
+  pinInnerPid(pid: number): string | undefined {
+    if (this.reaped() || pid <= 0 || pid === this.rootPid) return undefined;
+    const stat = readProcStat(pid);
+    if (!stat || !isLiveState(stat.state)) return undefined;
+    const knownStart = this.known.get(pid);
+    if (knownStart !== undefined) return stat.start === knownStart ? knownStart : undefined;
+    if (stat.ppid !== this.rootPid && stat.pgrp !== this.rootPid) return undefined;
+    this.known.set(pid, stat.start);
+    return stat.start;
+  }
+
   /** An incomplete scan cannot establish group ownership or absence (GOAL-78). */
   snapshot(): Map<number, ProcStat> | undefined {
     let entries: string[];
@@ -1152,7 +1165,7 @@ class SandboxDescendantTracker {
       const direct = children.get(this.rootPid) ?? [];
       if (direct.length > 0) root = direct[0];
     }
-    if (root === undefined) return [];
+    if (root === undefined || !this.known.has(root) || stats.get(root)?.start !== this.known.get(root)) return [];
     const result: number[] = [];
     const queue = [...(children.get(root) ?? [])];
     while (queue.length > 0) {
@@ -1317,9 +1330,12 @@ function spawnBwrapProcess(
             const parsed = JSON.parse(line) as Record<string, unknown>;
             if (typeof parsed['child-pid'] === 'number' && Number.isInteger(parsed['child-pid'])) {
               const innerPid = parsed['child-pid'];
-              if (jsonStatus.childPid !== innerPid || jsonStatus.childPidStart === undefined) {
-                jsonStatus.childPid = innerPid;
-                jsonStatus.childPidStart = readProcStat(innerPid)?.start;
+              if (jsonStatus.childPid === undefined) {
+                const start = tracker.pinInnerPid(innerPid);
+                if (start !== undefined) {
+                  jsonStatus.childPid = innerPid;
+                  jsonStatus.childPidStart = start;
+                }
               }
             }
             if (typeof parsed['exit-code'] === 'number' && Number.isInteger(parsed['exit-code'])) {
@@ -1460,9 +1476,7 @@ function spawnBwrapProcess(
       if (jsonBuffer.trim().length > 0) {
         try {
           const parsed = JSON.parse(jsonBuffer.trim()) as Record<string, unknown>;
-          if (typeof parsed['child-pid'] === 'number' && Number.isInteger(parsed['child-pid'])) {
-            jsonStatus.childPid = parsed['child-pid'];
-          }
+          // Never pair a late child-pid with a previously pinned start time after reap.
           if (typeof parsed['exit-code'] === 'number' && Number.isInteger(parsed['exit-code'])) {
             jsonStatus.exitCode = parsed['exit-code'];
           }

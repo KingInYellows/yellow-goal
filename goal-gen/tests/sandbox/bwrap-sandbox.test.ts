@@ -301,6 +301,44 @@ echo '{"exit-code":0}' >&3
     });
   });
 
+  it.each(['unreadable', 'reused', 'unrelated'] as const)('tracks a status-only child when %s', async (scenario) => {
+    const { adapter, checkout } = stub();
+    const preflight = await adapter.preflight();
+    expect(preflight.ok).toBe(true);
+    vi.spyOn(adapter, 'preflight').mockResolvedValue(preflight);
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+    // Wait for the initial stat read before exiting. No directory snapshot ever includes this child.
+    const child = 9_000_003;
+    writeExecutableScript(path.join(checkout, 'stub-bwrap'), `#!/bin/sh
+echo '{"child-pid":${child}}' >&3
+i=0
+while [ ! -f pinned ] && [ "$i" -lt 100 ]; do sleep .01; i=$((i+1)); done
+echo '{"exit-code":0}' >&3
+printf '{"child-pid":9000004}' >&3
+`);
+    let leader: number;
+    let reads = 0;
+    proc.list = () => [String(process.pid)];
+    proc.stat = (pid) => {
+      leader ??= pid;
+      if (pid === child) {
+        if (reads++ === 0) writeFileSync(path.join(checkout, 'pinned'), '');
+        else if (scenario === 'unreadable') throw Object.assign(new Error('unreadable'), { code: 'EIO' });
+      }
+      const parent = pid === child && scenario !== 'unrelated' ? leader : 1;
+      const start = pid === child && reads > 1 && scenario === 'reused' ? 2 : 1;
+      return `${pid} (proc) S ${parent} 1 ${'0 '.repeat(16)}${start} 0`;
+    };
+    const result = await adapter.runVerifier(
+      { checkoutPath: checkout, roMounts: [] },
+      { command: 'check', args: [], cwd: checkout, timeoutMs: 2_000 },
+    );
+    expect(reads).toBeGreaterThan(0);
+    expect(kill).not.toHaveBeenCalled();
+    expect(result.killReason).toBe(scenario === 'unreadable' ? 'sandbox-error' : 'none');
+    expect(result.processGroupSurvived).toBe(scenario === 'unreadable' ? true : undefined);
+  });
+
   it.each([
     ['readdir error', true],
     ['transient readdir error', false],
