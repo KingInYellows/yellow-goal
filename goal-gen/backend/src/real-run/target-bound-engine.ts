@@ -277,7 +277,9 @@ export function buildAttemptPrompt(
 
 function refused(err: RunApprovalError, knownApprovalId: string | undefined): TargetBoundRunOutcome {
   const details = err.details as { approvalId?: unknown } | undefined;
-  const approvalId = knownApprovalId ?? (typeof details?.approvalId === 'string' ? details.approvalId : undefined);
+  // The verifier checks the marker only after validating the record, hash and expiry (AGX-R6).
+  const approvalId = knownApprovalId ??
+    (err.code === 'APPROVAL_CONSUMED' && typeof details?.approvalId === 'string' ? details.approvalId : undefined);
   return {
     kind: 'refused',
     code: err.code,
@@ -312,8 +314,10 @@ function observe(hook: () => void): string | undefined {
 export async function runTargetBoundRun(input: TargetBoundRunInput): Promise<TargetBoundRunOutcome> {
   const clock = input.clock ?? (() => new Date());
   let prepared: PreflightTargetBoundRunResult;
+  let verifiedApprovalId: string | undefined;
   try {
     prepared = await preflightTargetBoundRun({
+      onApprovalVerified: (id) => { verifiedApprovalId = id; },
       manifestInputs: input.manifestInputs,
       approvalPath: input.approvalPath,
       sandbox: input.sandbox,
@@ -347,7 +351,7 @@ export async function runTargetBoundRun(input: TargetBoundRunInput): Promise<Tar
         attempts: [],
       };
     }
-    if (err instanceof RunApprovalError) return refused(err, undefined);
+    if (err instanceof RunApprovalError) return refused(err, verifiedApprovalId);
     throw err;
   }
   return runConsumed(input, prepared, clock);

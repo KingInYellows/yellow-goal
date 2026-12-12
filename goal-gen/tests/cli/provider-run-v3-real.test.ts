@@ -15,6 +15,10 @@ import { main } from '../../backend/src/cli/index';
 import { parseRunInvocation } from '../../backend/src/cli/protocol-run-options';
 import { runProviderV3Real, type ProviderRunV3RealOptions } from '../../backend/src/cli/provider-run-v3-real';
 import { mintTargetBoundApprovalRecord, writeFileExclusive } from '../../backend/src/cli/run-approval';
+import { approvalMarkerPath } from '../../backend/src/cli/run-approval-verifier';
+import { PROTOCOL_STDOUT_MAX_EVENT_BYTES } from '../../backend/src/events/protocol-stdout-writer';
+import * as engine from '../../backend/src/real-run/target-bound-engine';
+import * as targetBound from '../../backend/src/target-bound';
 import { RunEventSchema } from '../../backend/src/contracts/run-event';
 import { RepositoryGoalRequestSchema } from '../../backend/src/contracts/request';
 import type { TargetBoundWorker, TargetBoundWorkerInput } from '../../backend/src/real-run/target-bound-worker';
@@ -230,9 +234,128 @@ describe('provider v3 target-bound run: consumed outcomes (TBX-R29)', () => {
   });
 });
 
+describe('provider v3 terminal byte budget (PP-09)', () => {
+  const escaped = '😃"\\\n\u0001'.repeat(40_000);
+  function summary() {
+    expectValidStream();
+    const lines = out().trimEnd().split('\n');
+    for (const line of lines) expect(Buffer.byteLength(line + '\n')).toBeLessThanOrEqual(PROTOCOL_STDOUT_MAX_EVENT_BYTES);
+    expect(events().filter((e) => e.type === 'run.summary')).toHaveLength(1);
+    return events().at(-1)!.payload;
+  }
+
+  it('bounds rejected reasons at both levels and retains every full bundle decision', async () => {
+    const approvalId = await mintApproval();
+    const verify = targetBound.verifyTargetBoundPatch;
+    const reasons = ['check:value:failed', escaped, 'last failure'];
+    vi.spyOn(targetBound, 'verifyTargetBoundPatch').mockImplementation(async (input) => {
+      const result = await verify(input);
+      return { ...result, decision: { accepted: false, reasons } };
+    });
+    expect(await run(fakeWorker([3, 3]))).toBe(1);
+    const sample = ['check:value:failed', '[truncated: 2 reasons omitted]'];
+    const payload = summary();
+    expect(payload).toMatchObject({
+      outcome: 'verification-rejected', approvalId, baseSha: fx.baseSha, bundleDir: fx.bundleDir,
+      stopReason: 'loop-detected', reasons: ['check:value:failed', '[truncated: 3 reasons omitted]'],
+      attempts: [1, 2].map((attemptIndex) => ({ attemptIndex, accepted: false, reasons: sample })),
+    });
+    expect(payload).not.toHaveProperty('candidateCommit');
+    expect(error().error).toMatchObject({ code: 'RUN_VERIFICATION_REJECTED', message: expect.stringContaining('truncated') });
+    const { bundle } = targetBound.readPersistedTargetBoundBundle(fx.bundleDir);
+    expect(bundle.attempts.map((a) => a.decision.reasons)).toEqual([reasons, reasons]);
+    expect(bundle.decision).toEqual({ accepted: false, reasons: [...reasons, 'stopped:loop-detected'] });
+  });
+
+  it('clips a path sample below 200 entries without losing the verified commit or shortening the bundle', async () => {
+    const approvalId = await mintApproval();
+    const paths = ['small', ...Array.from({ length: 170 }, (_, i) => i + '中"\\'.repeat(1000))];
+    const extract = targetBound.extractFilteredCandidatePatch;
+    vi.spyOn(targetBound, 'extractFilteredCandidatePatch').mockImplementation((input) => {
+      const result = extract(input);
+      return result.ok ? { ...result, outOfScopeChanges: paths } : result;
+    });
+    expect(await run(fakeWorker([2]))).toBe(0);
+    const payload = summary();
+    const ref = `refs/heads/goal-gen/candidate/${approvalId}`;
+    expect(payload).toMatchObject({
+      outcome: 'verified', approvalId, candidateBranch: ref, candidateCommit: git(fx.repo, ['rev-parse', ref]),
+      outOfScopeChangesCount: paths.length, outOfScopeChangesTruncated: true, attempts: [{ accepted: true }],
+    });
+    const sample = payload.outOfScopeChanges as string[];
+    expect(sample.length).toBeGreaterThan(0);
+    expect(sample.length).toBeLessThan(paths.length);
+    expect(sample).toEqual(paths.slice(0, sample.length));
+    const { bundle } = targetBound.readPersistedTargetBoundBundle(fx.bundleDir);
+    expect(bundle.outOfScopeChanges).toEqual(paths);
+    expect(bundle.attempts[0]!.outOfScopeChanges).toEqual(paths);
+    expect(err()).toBe('');
+  });
+
+  it('bounds oversized worker errors without changing the failure', async () => {
+    const approvalId = await mintApproval();
+    expect(await run(fakeWorker([]), { workerFactory: () => { throw new Error(escaped.repeat(2)); } })).toBe(1);
+    expect(summary()).toMatchObject({
+      outcome: 'worker-failed', approvalId, reason: 'engine-error', evidence: { message: expect.stringContaining('truncated') },
+    });
+    expect(error().error.code).toBe('RUN_WORKER_FAILED');
+  });
+
+  it('preserves the protocol failure discriminator on an oversized post-start throw', async () => {
+    const approvalId = await mintApproval();
+    const realRun = engine.runTargetBoundRun;
+    vi.spyOn(engine, 'runTargetBoundRun').mockImplementationOnce(async (input) => {
+      await realRun(input);
+      throw new Error(escaped.repeat(2));
+    });
+    expect(await run(fakeWorker(['error']))).toBe(1);
+    const payload = summary();
+    expect(payload).toMatchObject({
+      outcome: 'worker-failed', approvalId, reason: 'engine-error',
+      evidence: { stage: 'protocol', message: expect.stringContaining('truncated') },
+    });
+    expect(payload).not.toHaveProperty('attempts');
+    expect(error().error).toMatchObject({ code: 'RUN_WORKER_FAILED', approvalId, message: expect.stringContaining('truncated') });
+  });
+
+  it('counts the actual envelope and line feed at the exact UTF-8 byte limit', async () => {
+    async function fail(message: string) {
+      stdout.mockClear();
+      stderr.mockClear();
+      await mintApproval();
+      expect(await run(fakeWorker([]), { workerFactory: () => { throw new Error(message); } })).toBe(1);
+      await rm(fx.approvalPath);
+      expect(error().error.code).toBe('RUN_WORKER_FAILED');
+      return out().split('\n').at(-2)! + '\n';
+    }
+    // UUIDs, hashes and timestamps vary in value but have fixed lengths.
+    const prefix = '🍋"\\\n';
+    const bytes = Buffer.byteLength(await fail(prefix));
+    const exact = prefix + 'a'.repeat(PROTOCOL_STDOUT_MAX_EVENT_BYTES - bytes);
+    const atLimit = await fail(exact);
+    expect(Buffer.byteLength(atLimit)).toBe(PROTOCOL_STDOUT_MAX_EVENT_BYTES);
+    expect(JSON.parse(atLimit).payload.evidence.message === exact).toBe(true);
+    const over = await fail(exact + 'a');
+    expect(Buffer.byteLength(over)).toBeLessThan(PROTOCOL_STDOUT_MAX_EVENT_BYTES);
+    expect(JSON.parse(over).payload.evidence.message).toContain('truncated');
+  });
+
+  it('fails the transport once if even mandatory fields cannot fit', async () => {
+    const approvalId = await mintApproval();
+    const realRun = engine.runTargetBoundRun;
+    vi.spyOn(engine, 'runTargetBoundRun').mockImplementationOnce(async (input) => {
+      const result = await realRun(input);
+      return { ...result, manifestHash: 'x'.repeat(PROTOCOL_STDOUT_MAX_EVENT_BYTES) };
+    });
+    expect(await run(fakeWorker(['error']))).toBe(1);
+    expect(events().map((e) => e.type)).toEqual(['run.start', 'run.spend']);
+    expect(error().error).toMatchObject({ code: 'RUN_STDOUT_TRANSPORT_FAILED', approvalId });
+  });
+});
+
 describe('provider v3 target-bound run: refusals emit no events (TBX-R11)', () => {
   it('a reused approval is refused with zero stdout bytes and no worker invocation', async () => {
-    await mintApproval();
+    const approvalId = await mintApproval();
     expect(await run(fakeWorker([2]))).toBe(0);
     stdout.mockClear();
     stderr.mockClear();
@@ -241,8 +364,45 @@ describe('provider v3 target-bound run: refusals emit no events (TBX-R11)', () =
     const worker = fakeWorker([2]);
     expect(await run(worker)).toBe(1);
     expect(out()).toBe('');
-    expect(error().error).toMatchObject({ code: 'APPROVAL_CONSUMED' });
+    expect(error().error).toMatchObject({ code: 'APPROVAL_CONSUMED', approvalId });
     expect(worker.inputs).toEqual([]);
+  });
+
+  it.each(['AUTH_MODE_MISMATCH', 'SANDBOX_UNAVAILABLE', 'BASE_SHA_UNKNOWN', 'EVIDENCE_DESTINATION_REFUSED'])(
+    'identifies the verified approval on %s without consuming it', async (code) => {
+      if (code === 'BASE_SHA_UNKNOWN') fx.baseSha = 'b'.repeat(40);
+      const approvalId = await mintApproval();
+      const worker = fakeWorker([]);
+      const sandbox = mockSandbox();
+      if (code === 'SANDBOX_UNAVAILABLE') sandbox.preflight = async () => ({
+        ok: false, adapter: sandbox.kind, code: 'SANDBOX_UNAVAILABLE', message: 'fixture failed',
+        diagnostics: {
+          platform: 'linux', bwrapPath: null, probeCommand: [], probeExitCode: null, probeSignal: null,
+          probeStderr: '', apparmorRestrictUnprivilegedUserns: null, unprivilegedUsernsClone: null,
+          maxUserNamespaces: null, hints: [],
+        },
+      });
+      if (code === 'EVIDENCE_DESTINATION_REFUSED') await mkdir(fx.bundleDir);
+      const env = code === 'AUTH_MODE_MISMATCH' ? { ANTHROPIC_API_KEY: 'fixture' } : {};
+      expect(await run(worker, { sandbox, env })).toBe(1);
+      expect(error().error).toMatchObject({ code, approvalId });
+      expect(out()).toBe('');
+      expect(worker.inputs).toEqual([]);
+      expect(existsSync(approvalMarkerPath(approvalId, fx))).toBe(false);
+      expect(existsSync(fx.ledger)).toBe(false);
+    },
+  );
+
+  it('never trusts the ID from an invalid record', async () => {
+    const approvalId = await mintApproval();
+    await writeFile(fx.approvalPath, JSON.stringify({ approvalId }));
+    const worker = fakeWorker([]);
+    expect(await run(worker)).toBe(1);
+    expect(error().error.code).toBe('APPROVAL_INVALID');
+    expect(error().error).not.toHaveProperty('approvalId');
+    expect(out()).toBe('');
+    expect(worker.inputs).toEqual([]);
+    expect(existsSync(approvalMarkerPath(approvalId, fx))).toBe(false);
   });
 
   it('a request that keeps the target read-only is refused before the approval is read', async () => {
@@ -254,6 +414,7 @@ describe('provider v3 target-bound run: refusals emit no events (TBX-R11)', () =
     expect(await run(worker)).toBe(1);
     expect(out()).toBe('');
     expect(error().error).toMatchObject({ code: 'MANIFEST_INVALID' });
+    expect(error().error).not.toHaveProperty('approvalId');
     expect(worker.inputs).toEqual([]);
     expect(existsSync(fx.ledger)).toBe(false);
   });
@@ -263,6 +424,7 @@ describe('provider v3 target-bound run: refusals emit no events (TBX-R11)', () =
     expect(await run(worker)).toBe(1);
     expect(out()).toBe('');
     expect(error().error).toMatchObject({ code: 'APPROVAL_MISSING' });
+    expect(error().error).not.toHaveProperty('approvalId');
     expect(worker.inputs).toEqual([]);
   });
 
@@ -276,6 +438,7 @@ describe('provider v3 target-bound run: refusals emit no events (TBX-R11)', () =
     expect(out()).toBe('');
     // The manifest differs from the approved one, so the approval refuses first (TBX-R11 order).
     expect(error().error).toMatchObject({ code: 'APPROVAL_HASH_MISMATCH' });
+    expect(error().error).not.toHaveProperty('approvalId');
     expect(worker.inputs).toEqual([]);
   });
 });

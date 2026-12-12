@@ -109,6 +109,14 @@ stays empty and stderr carries one `{"error":{"code","message","approvalId"?}}` 
 `verification-rejected` (`RUN_VERIFICATION_REJECTED`) or a broken stdout
 (`RUN_STDOUT_TRANSPORT_FAILED`); `2` usage.
 
+**Version boundary.** Released 0.5.0 caps paths by count only. Large diagnostics can break
+stdout, and some post-verification refusals lack an ID. The proposed next release also budgets
+the serialized summary including LF. It marks shortened reason lists with a final
+`[truncated: N reasons omitted]` string and oversized worker evidence with a truncation message.
+Use the complete bundle for all paths and decisions. An oversized mandatory envelope still fails
+the transport. Refusals include the ID only after approval validation. These changes require a
+new release before consumers can rely on them. No new payload keys or protocol IDs are required.
+
 Before consumption the engine refuses, in this order: `MANIFEST_INVALID` → the approval checks
 (`APPROVAL_*`) → `AUTH_MODE_MISMATCH` → `SANDBOX_UNAVAILABLE` / `TOOLS_UNCONFINED` →
 `BASE_SHA_UNKNOWN` → `RO_MOUNT_INVALID` → `EVIDENCE_DESTINATION_REFUSED` → `RUN_CANCELLED`. A
@@ -121,12 +129,13 @@ until `maxAttempts`, the `totalUsd` budget, or two identical failures (`loop-det
 
 On `verified` only, the engine writes the bundle without its `COMPLETE` marker, creates
 `refs/heads/goal-gen/candidate/<approvalId>` off `baseSha` (non-force; `CANDIDATE_REF_EXISTS` if the
-name is taken), and then writes `COMPLETE`. If any of that fails, the ref is rolled back and the
-outcome is `worker-failed`. If your `HEAD` or index changed during the run, the outcome is
+name is taken), and then writes `COMPLETE`. On a handled failure after publication, the engine
+attempts to roll back its own ref and reports `worker-failed`. A hard stop can leave a ref
+without `COMPLETE` or a summary. If your `HEAD` or index changed during the run, the outcome is
 `worker-failed` (`source-mutated`), never `verified`.
 
 From consumption on, SIGHUP, SIGINT and SIGTERM stop the attempt (`worker-failed`, `cancel`) instead
-of killing the engine. Every temporary checkout and reservation sentinel is removed on every path.
+of killing the engine. Normal cleanup removes temporary checkouts and reservation sentinels.
 
 ## 4. Inspect, reproduce and decide
 
@@ -140,9 +149,29 @@ offline checkout and must reproduce the engine's decision (`decision.accepted: t
 `verified` run). It refuses a bundle without `COMPLETE` (`BUNDLE_INCOMPLETE`). If a `roMount` changed
 since the run, it says so; `--allow-ro-mount-drift` replays anyway and records the drift.
 
-Then read the diff yourself. To accept, merge or cherry-pick the candidate branch with your normal
-review flow. To discard, delete the branch (`git branch -D goal-gen/candidate/<approvalId>`). No
-engine verb accepts, merges or pushes a candidate for you.
+### Interrupted publication and recovery
+
+A candidate branch alone proves nothing about finalization. Use the original approval and its
+approved bundle and ledger paths. The ref suffix is the **approval ID**. The event envelope has
+a separate `runId`. Before considering the diff, check all of the following.
+
+1. Match the approved repository, `approvalId`, `manifestHash` and `baseSha` to `run.start` and
+   `<bundleDir>/manifest.json`. Match each ledger entry to `run.spend` by `approvalId` and
+   `attemptIndex`, checking `costUsd`, `turns`, `durationMs` and `exitClass` (null cost is unknown).
+   Check the exact ref name against `candidateBranch` in the bundle and summary.
+   In the approved repository, `git symbolic-ref -q <full-ref>` must indicate a direct ref
+   (exit 1). Use `git show-ref --verify --hash <full-ref>` and `git show -s --format='%P %T' <oid>`
+   to match `candidateCommit`, the single parent `baseSha` and `candidateTree`.
+2. Require a clean process exit, a terminal `verified` summary with matching commit and ref,
+   a valid `COMPLETE` marker, an accepted bundle decision, and fresh step 4 replay with matching
+   identity, accepted decision and no mount drift. Inspect `git diff <baseSha>..<oid>` against
+   `allowedPaths`. Only a human can accept the candidate.
+3. If the stream was interrupted, the ref moved, replay says `BUNDLE_INCOMPLETE`, or any check
+   disagrees, stop. Preserve the ref, original approval, events, stderr, ledger, bundle artifacts
+   and any reservation sentinels for inspection. Never manufacture a marker, reset consumption
+   or retry with that approval. Confirm the original run has stopped. A retry needs a fresh
+   approval and unused evidence paths. Leave any ref disposal to the operator after rechecking
+   the exact direct ref, expected OID and worktree use. Never force-delete by branch name alone.
 
 ## Rehearsal (fake worker, zero spend)
 

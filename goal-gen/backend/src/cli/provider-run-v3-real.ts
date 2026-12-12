@@ -12,8 +12,9 @@
  * There are no `gate.*` events: the approval replaces the DoD confirmation (TBX-R30). Exit codes
  * keep the ADR-0016 contract: 0 verified (awaiting a human), 1 any failure, 2 usage.
  */
+import type { RunEvent } from '../contracts/run-event';
 import { RunEventEmitter } from '../events/run-event-emitter';
-import { createProtocolStdoutWriter, type ProtocolStdoutWriter } from '../events/protocol-stdout-writer';
+import { createProtocolStdoutWriter, PROTOCOL_STDOUT_MAX_EVENT_BYTES, type ProtocolStdoutWriter } from '../events/protocol-stdout-writer';
 import {
   runTargetBoundRun,
   type TargetBoundRunInput,
@@ -126,6 +127,75 @@ function summaryPayload(outcome: ConsumedOutcome): Record<string, unknown> {
   }
 }
 
+// Only the v3 projection may lose diagnostics. Never edit engine results or bundle records.
+type SummaryDiagnostics = {
+  attempts?: Array<{ reasons: string[] }>;
+  reasons?: string[];
+  outOfScopeChanges?: string[];
+  outOfScopeChangesTruncated?: true;
+  evidence?: Record<string, unknown>;
+};
+
+function jsonBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
+
+/** Whole strings only. Charge the JSON quotes, escapes and a comma for each retained item. */
+function prefix(values: string[], budget: number): string[] {
+  const kept: string[] = [];
+  for (const value of values) {
+    budget -= jsonBytes(value) + 1;
+    if (budget < 0) break;
+    kept.push(value);
+  }
+  return kept;
+}
+
+function sampleReasons(values: string[], budget: number): string[] {
+  const kept = prefix(values, budget);
+  if (kept.length < values.length) kept.push(`[truncated: ${values.length - kept.length} reasons omitted]`);
+  return kept;
+}
+
+/** PP-09 includes the actual minted envelope and LF. At most two projections, no retry loop. */
+function fitSummary(event: RunEvent): RunEvent {
+  const limit = PROTOCOL_STDOUT_MAX_EVENT_BYTES - 1;
+  if (jsonBytes(event) <= limit) return event;
+  const original = event.payload as SummaryDiagnostics;
+  const project = (budget: number): RunEvent => {
+    const payload = { ...original };
+    if (original.outOfScopeChanges) {
+      payload.outOfScopeChanges = prefix(original.outOfScopeChanges, budget);
+      if (payload.outOfScopeChanges.length < original.outOfScopeChanges.length) {
+        payload.outOfScopeChangesTruncated = true;
+      }
+    }
+    if (original.reasons) payload.reasons = sampleReasons(original.reasons, budget);
+    if (original.attempts) {
+      payload.attempts = original.attempts.map((a) => ({ ...a, reasons: sampleReasons(a.reasons, budget) }));
+    }
+    if (original.evidence && jsonBytes(original.evidence) > budget) {
+      // Keep verdict and recovery flags even if a failure has no durable bundle.
+      const evidence: Record<string, unknown> = { message: '[truncated: worker failure details omitted]' };
+      // This discriminator identifies the post-start fallback without an attempt array.
+      if (original.evidence.stage === 'protocol') evidence.stage = 'protocol';
+      for (const [key, value] of Object.entries(original.evidence)) {
+        if (typeof value === 'boolean' || typeof value === 'number') evidence[key] = value;
+      }
+      payload.evidence = evidence;
+    }
+    return { ...event, payload };
+  };
+
+  // Reserve all mandatory fields and omission markers before sharing spare bytes between
+  // the paths, rejection reasons (or failure evidence), and each attempt's reasons.
+  const remaining = limit - jsonBytes(project(0));
+  if (remaining < 0) throw new Error('required v3 run.summary fields exceed the protocol byte limit');
+  const result = project(Math.floor(remaining / (2 + (original.attempts?.length ?? 0))));
+  if (jsonBytes(result) > limit) throw new Error('v3 run.summary exceeds the protocol byte limit');
+  return result;
+}
+
 function failureOf(outcome: ConsumedOutcome): ErrorBody | undefined {
   switch (outcome.kind) {
     case 'worker-failed':
@@ -133,7 +203,7 @@ function failureOf(outcome: ConsumedOutcome): ErrorBody | undefined {
     case 'verification-rejected':
       return {
         code: 'RUN_VERIFICATION_REJECTED',
-        message: `verification rejected the candidate (${outcome.stopReason}): ${outcome.reasons.join('; ')}`,
+        message: `verification rejected the candidate (${outcome.stopReason}): ${sampleReasons(outcome.reasons, 8192).join('; ')}`,
         approvalId: outcome.approvalId,
       };
     case 'verified':
@@ -187,7 +257,7 @@ export async function runProviderV3Real(invocation: TargetBoundInvocation, optio
       sink: (envelope) => {
         // Keep the emitter's plaintext catch unreachable even for a misbehaving injected writer.
         try {
-          activeWriter.write(envelope);
+          activeWriter.write(envelope.type === 'run.summary' ? fitSummary(envelope) : envelope);
         } catch (error) {
           transportError ??= new Error(normalizedMessage(error));
           onWriterFailure();
@@ -258,7 +328,9 @@ export async function runProviderV3Real(invocation: TargetBoundInvocation, optio
   if (outcome === undefined) {
     // No outcome: an error thrown before the approval was read, or an unexpected engine throw.
     if (started === undefined) throw thrown ?? new Error('target-bound run produced no outcome');
-    writeError({ code: 'RUN_WORKER_FAILED', message: `worker run failed: engine-error: ${normalizedMessage(thrown)}`, approvalId: started.approvalId });
+    const detail = normalizedMessage(thrown);
+    const diagnostic = jsonBytes(detail) <= 8192 ? detail : '[truncated: protocol failure details omitted]';
+    writeError({ code: 'RUN_WORKER_FAILED', message: `worker run failed: engine-error: ${diagnostic}`, approvalId: started.approvalId });
     return 1;
   }
   if (outcome.kind === 'refused') {

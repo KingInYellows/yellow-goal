@@ -116,6 +116,21 @@ Verified against `yellow-goal` `main` (`54c21dd`, `goal-gen` `0.4.0`):
 - **R30.** Protocol v3 real runs shall reject `--yes` (usage error) and reject legacy `--executor claude-code` without spawning (`AGX-R26` parity).
 - **R31.** The engine version carrying Protocol v3 shall be released as `goal-gen` `v0.5.0` through `.github/workflows/release.yml` (`goal-gen-0.5.0.tgz` verified SHA-256) before any `yellow-plugins` consumer pins it.
 
+#### R11 and R29 clarifications for the next engine release
+
+A refusal produces one stderr error and no events, worker or new consumption marker.
+Include the verified `approvalId` for subsequent refusals and for an already consumed valid
+record (AGX-R6). Never copy an ID from an unread or invalid record.
+
+Measure the serialized UTF-8 envelope including LF (PP-09, 1 MiB). Preserve identity,
+outcome, every attempt verdict, stop/failure reason, accounting and applicable bundle and
+candidate fields. Sample whole diagnostic strings deterministically. Indicate omitted paths
+with the existing count and truncation flag, omitted reasons with a counted string in each
+affected list, and oversized failure evidence with an explicit message. The durable bundle
+retains the full diagnostics. If even the required fields cannot fit, fail the transport once
+without emitting an invalid or misleading summary. A candidate ref alone never proves R27
+completed. The branch suffix is the approval ID, distinct from the event envelope's run ID.
+
 ### Consumer v3 (`yellow-plugins`)
 
 - **R32.** `yellow-plugins` shall pin the released `goal-gen` `0.5.0` tarball with a passing compatibility gate while keeping existing v1/v2 stub and Layer-4a commands unchanged.
