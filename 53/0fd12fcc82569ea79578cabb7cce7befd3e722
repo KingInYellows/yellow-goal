@@ -1,0 +1,21 @@
+goal-gen/backend/src/real-run/target-bound-worker.ts
+  s_363ea21e68a6b0::t_06c99461154bce 181
+goal-gen/tests/real-run/target-bound-worker.test.ts
+  s_363ea21e68a6b0::t_88e92718a2a6ce 184-192
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "530fd12fcc82569ea79578cabb7cce7befd3e722",
+  "prompts": {},
+  "sessions": {
+    "s_363ea21e68a6b0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26b7b-97c3-7fd3-a123-ceb8fb99f895",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "KingInYellow18 <145942014+KingInYellow18@users.noreply.github.com>"
+    }
+  }
+}
