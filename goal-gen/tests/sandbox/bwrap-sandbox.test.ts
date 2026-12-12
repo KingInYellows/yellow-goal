@@ -301,13 +301,21 @@ echo '{"exit-code":0}' >&3
     });
   });
 
-  it.each(['unreadable', 'reused', 'unrelated'] as const)('tracks a status-only child when %s', async (scenario) => {
+  it.each([
+    ['unreadable', true],
+    ['unreadable from first stat', true],
+    ['exited after failed first stat', false],
+    ['unreadable member after reap', true],
+    ['reused after a failed status read', false],
+    ['reused', false],
+    ['unrelated', false],
+  ] as const)('tracks a status-only child when %s', async (scenario, uncertain) => {
     const { adapter, checkout } = stub();
     const preflight = await adapter.preflight();
     expect(preflight.ok).toBe(true);
     vi.spyOn(adapter, 'preflight').mockResolvedValue(preflight);
     const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-    // Wait for the initial stat read before exiting. No directory snapshot ever includes this child.
+    // Wait for the status stat read before exiting. Only the reuse fixture has an earlier pin.
     const child = 9_000_003;
     writeExecutableScript(path.join(checkout, 'stub-bwrap'), `#!/bin/sh
 echo '{"child-pid":${child}}' >&3
@@ -318,15 +326,37 @@ printf '{"child-pid":9000004}' >&3
 `);
     let leader: number;
     let reads = 0;
-    proc.list = () => [String(process.pid)];
+    const member = 9_000_005;
+    let memberReads = 0;
+    const prePinned = scenario === 'reused after a failed status read';
+    proc.list = () => {
+      if (prePinned && reads === 0) return [process.pid, leader, child].map(String);
+      // The exit handler rechecks the pinned child before the first post-reap scan.
+      if (scenario === 'unreadable member after reap' && reads >= 2 && memberReads === 0) {
+        return [process.pid, member].map(String);
+      }
+      return [String(process.pid)];
+    };
     proc.stat = (pid) => {
       leader ??= pid;
+      if (pid === member) {
+        if (memberReads++ > 0) throw Object.assign(new Error('unreadable'), { code: 'EIO' });
+        return `${pid} (proc) S 1 ${leader} ${'0 '.repeat(16)}1 0`;
+      }
       if (pid === child) {
-        if (reads++ === 0) writeFileSync(path.join(checkout, 'pinned'), '');
+        if (++reads === (prePinned ? 2 : 1)) writeFileSync(path.join(checkout, 'pinned'), '');
         else if (scenario === 'unreadable') throw Object.assign(new Error('unreadable'), { code: 'EIO' });
+        if (prePinned && reads === 2) throw Object.assign(new Error('unreadable'), { code: 'EIO' });
+        if (scenario === 'unreadable from first stat' || scenario === 'exited after failed first stat') {
+          const code = reads > 1 && scenario === 'exited after failed first stat' ? 'ENOENT' : 'EACCES';
+          throw Object.assign(new Error(code), { code });
+        }
+        if (scenario === 'unreadable member after reap' && reads > 1) {
+          throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+        }
       }
       const parent = pid === child && scenario !== 'unrelated' ? leader : 1;
-      const start = pid === child && reads > 1 && scenario === 'reused' ? 2 : 1;
+      const start = pid === child && reads > 1 && (scenario === 'reused' || prePinned) ? 2 : 1;
       return `${pid} (proc) S ${parent} 1 ${'0 '.repeat(16)}${start} 0`;
     };
     const result = await adapter.runVerifier(
@@ -334,9 +364,12 @@ printf '{"child-pid":9000004}' >&3
       { command: 'check', args: [], cwd: checkout, timeoutMs: 2_000 },
     );
     expect(reads).toBeGreaterThan(0);
+    if (prePinned) expect(reads).toBeGreaterThan(2);
     expect(kill).not.toHaveBeenCalled();
-    expect(result.killReason).toBe(scenario === 'unreadable' ? 'sandbox-error' : 'none');
-    expect(result.processGroupSurvived).toBe(scenario === 'unreadable' ? true : undefined);
+    if (scenario === 'unreadable member after reap') expect(memberReads).toBeGreaterThan(1);
+    if (scenario === 'exited after failed first stat') expect(reads).toBeGreaterThan(1);
+    expect(result.killReason).toBe(uncertain ? 'sandbox-error' : 'none');
+    expect(result.processGroupSurvived).toBe(uncertain ? true : undefined);
   });
 
   it.each([

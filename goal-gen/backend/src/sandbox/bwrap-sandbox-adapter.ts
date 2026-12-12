@@ -1069,6 +1069,8 @@ function isLiveState(state: string): boolean {
 
 class SandboxDescendantTracker {
   private readonly known = new Map<number, string>();
+  // These observations require an exit check but never grant permission to signal a PID.
+  private readonly unconfirmed = new Map<number, string | undefined>();
   private readonly rootStart: string | undefined;
   private groupReused = false;
 
@@ -1083,6 +1085,7 @@ class SandboxDescendantTracker {
   pinInnerPid(pid: number): string | undefined {
     if (this.reaped() || pid <= 0 || pid === this.rootPid) return undefined;
     const stat = readProcStat(pid);
+    if (stat === null) this.unconfirmed.set(pid, undefined);
     if (!stat || !isLiveState(stat.state)) return undefined;
     const knownStart = this.known.get(pid);
     if (knownStart !== undefined) return stat.start === knownStart ? knownStart : undefined;
@@ -1190,7 +1193,20 @@ class SandboxDescendantTracker {
       for (const [pid, stat] of stats) {
         if (stat.pgrp !== this.rootPid || !isLiveState(stat.state) || this.known.get(pid) === stat.start) continue;
         anyAlive = true;
+        this.unconfirmed.set(pid, stat.start);
         safeKillVerifiedPid(pid, stat.start, 'SIGKILL', this.rootPid);
+      }
+    }
+    // A subsequent directory listing can omit a status-only child or a member first seen
+    // after reap. Require a direct exit, zombie or changed identity before forgetting it.
+    for (const [pid, start] of this.unconfirmed) {
+      const stat = stats?.get(pid) ?? readProcStat(pid);
+      // A failed status read must not hide a start time pinned by a separate snapshot.
+      const expected = start ?? this.known.get(pid);
+      if (stat === null || (stat && isLiveState(stat.state) && (expected === undefined || stat.start === expected))) {
+        anyAlive = true;
+      } else {
+        this.unconfirmed.delete(pid);
       }
     }
     for (const [pid, start] of this.known) {
