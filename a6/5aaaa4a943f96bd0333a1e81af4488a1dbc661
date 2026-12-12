@@ -1,0 +1,52 @@
+goal-gen/plans/specs/target-bound-verified-execution.md
+  s_363ea21e68a6b0::t_1e5129f2f1f4e2 107
+  s_363ea21e68a6b0::t_88b895bc7d516d 106
+goal-gen/backend/src/target-bound/bundle.ts
+  s_363ea21e68a6b0::t_e12714080306c2 75
+goal-gen/tests/real-run/target-bound-worker.test.ts
+  s_363ea21e68a6b0::t_ed6f08146a041f 141-155,159-167
+  s_363ea21e68a6b0::t_fc02f68fdb15d9 156-158
+goal-gen/backend/src/real-run/target-bound-worker.ts
+  s_363ea21e68a6b0::t_fc02f68fdb15d9 185-190
+  s_363ea21e68a6b0::t_a486e3ee37d337 65-66,156,183-184
+  s_38ef2b6c4a0838::t_863ffe256e9795 191
+goal-gen/backend/src/real-run/target-bound-engine.ts
+  s_363ea21e68a6b0::t_1b79a14a53886a 511,514
+  s_363ea21e68a6b0::t_d044aa01a4edc0 507-510,512-513,635-642,799-800
+goal-gen/tests/real-run/spend-ledger.test.ts
+  s_363ea21e68a6b0::t_e12714080306c2 6,25-29,120-142
+  s_363ea21e68a6b0::t_5482a043640824 143
+goal-gen/backend/src/real-run/target-bound-spend-ledger.ts
+  s_363ea21e68a6b0::t_eebfafb8f7b6f3 7-8,10,12,35-36,52-53,58-62,64-76,78,81,83-84,86,92
+goal-gen/tests/real-run/target-bound-spend-ledger.test.ts
+  s_363ea21e68a6b0::t_2de7ec193ff151 57-58,60-66,72-111,138-146
+  s_363ea21e68a6b0::t_811d79005c5244 5,8,13,17-21,23-24,29-30,33-34,114
+goal-gen/backend/src/real-run/spend-ledger.ts
+  s_363ea21e68a6b0::t_eebfafb8f7b6f3 13,38-44,47-49,51-52,54-57,60-65,67-73,75-79,82-87,89
+goal-gen/tests/real-run/target-bound-engine.test.ts
+  s_363ea21e68a6b0::t_6e100c4120d036 10,14-15,202-213,270,281,380-466,512-513
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a65aaaa4a943f96bd0333a1e81af4488a1dbc661",
+  "prompts": {},
+  "sessions": {
+    "s_363ea21e68a6b0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26b7b-97c3-7fd3-a123-ceb8fb99f895",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "KingInYellow18 <145942014+KingInYellow18@users.noreply.github.com>"
+    },
+    "s_38ef2b6c4a0838": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26b4f-3764-77b2-a558-c3a7bd93894e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "KingInYellow18 <145942014+KingInYellow18@users.noreply.github.com>"
+    }
+  }
+}
