@@ -301,6 +301,23 @@ describe('provider v3 terminal byte budget (PP-09)', () => {
     expect(error().error.code).toBe('RUN_WORKER_FAILED');
   });
 
+  it('preserves the protocol failure discriminator on an oversized post-start throw', async () => {
+    const approvalId = await mintApproval();
+    const realRun = engine.runTargetBoundRun;
+    vi.spyOn(engine, 'runTargetBoundRun').mockImplementationOnce(async (input) => {
+      await realRun(input);
+      throw new Error(escaped.repeat(2));
+    });
+    expect(await run(fakeWorker(['error']))).toBe(1);
+    const payload = summary();
+    expect(payload).toMatchObject({
+      outcome: 'worker-failed', approvalId, reason: 'engine-error',
+      evidence: { stage: 'protocol', message: expect.stringContaining('truncated') },
+    });
+    expect(payload).not.toHaveProperty('attempts');
+    expect(error().error).toMatchObject({ code: 'RUN_WORKER_FAILED', approvalId, message: expect.stringContaining('truncated') });
+  });
+
   it('counts the actual envelope and line feed at the exact UTF-8 byte limit', async () => {
     async function fail(message: string) {
       stdout.mockClear();

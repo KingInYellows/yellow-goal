@@ -177,6 +177,8 @@ function fitSummary(event: RunEvent): RunEvent {
     if (original.evidence && jsonBytes(original.evidence) > budget) {
       // Keep verdict and recovery flags even if a failure has no durable bundle.
       const evidence: Record<string, unknown> = { message: '[truncated: worker failure details omitted]' };
+      // This discriminator identifies the post-start fallback without an attempt array.
+      if (original.evidence.stage === 'protocol') evidence.stage = 'protocol';
       for (const [key, value] of Object.entries(original.evidence)) {
         if (typeof value === 'boolean' || typeof value === 'number') evidence[key] = value;
       }
@@ -326,7 +328,9 @@ export async function runProviderV3Real(invocation: TargetBoundInvocation, optio
   if (outcome === undefined) {
     // No outcome: an error thrown before the approval was read, or an unexpected engine throw.
     if (started === undefined) throw thrown ?? new Error('target-bound run produced no outcome');
-    writeError({ code: 'RUN_WORKER_FAILED', message: `worker run failed: engine-error: ${normalizedMessage(thrown)}`, approvalId: started.approvalId });
+    const detail = normalizedMessage(thrown);
+    const diagnostic = jsonBytes(detail) <= 8192 ? detail : '[truncated: protocol failure details omitted]';
+    writeError({ code: 'RUN_WORKER_FAILED', message: `worker run failed: engine-error: ${diagnostic}`, approvalId: started.approvalId });
     return 1;
   }
   if (outcome.kind === 'refused') {
