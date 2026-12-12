@@ -1,0 +1,40 @@
+goal-gen/docs/operator-target-bound-run.md
+  s_363ea21e68a6b0::t_1e15bb678e2350 112-119,132-134,138,152-156,162-174
+  s_363ea21e68a6b0::t_0c027136052ac6 157-161
+goal-gen/plans/specs/target-bound-verified-execution.md
+  s_363ea21e68a6b0::t_2139fff9d5da7b 117-131
+goal-gen/backend/src/cli/provider-run-v3-real.ts
+  s_363ea21e68a6b0::t_dd0c76cb6130ce 15,17,130-134,136-169,171-177,184-196,204,258
+  s_363ea21e68a6b0::t_1e15bb678e2350 135,170,178-183
+goal-gen/plans/shells/target-bound-verified-execution-07-live-acceptance.md
+  s_363ea21e68a6b0::t_1e15bb678e2350 31-61
+  s_363ea21e68a6b0::t_742d7a42938fea 11,14,28
+goal-gen/backend/src/real-run/target-bound-engine.ts
+  s_363ea21e68a6b0::t_2139fff9d5da7b 280-282,317,320,354
+goal-gen/backend/src/target-bound/preflight.ts
+  s_363ea21e68a6b0::t_2139fff9d5da7b 75-76,102
+goal-gen/tests/cli/provider-run-v3-real.test.ts
+  s_363ea21e68a6b0::t_ff56c83b3137d7 18-21,237-338,341,350-386,388,400,410,424
+goal-gen/tests/real-run/target-bound-engine.test.ts
+  s_363ea21e68a6b0::t_851092a271af77 439,514-537
+goal-gen/tests/target-bound/branch-publisher.test.ts
+  s_363ea21e68a6b0::t_f42c3e8a474549 293-309
+goal-gen/tests/target-bound/bundle-and-reproduce.test.ts
+  s_363ea21e68a6b0::t_29c10c91335145 34-35,40-41,114,199,259-280
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b34078dd7e379ffe80517259975acac840baba3c",
+  "prompts": {},
+  "sessions": {
+    "s_363ea21e68a6b0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26b7b-97c3-7fd3-a123-ceb8fb99f895",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "KingInYellow18 <145942014+KingInYellow18@users.noreply.github.com>"
+    }
+  }
+}
