@@ -71,7 +71,7 @@ Two runs. Run 1 found a prompt issue that #161 fixed; run 2 is the result of rec
 - `--unshare-net` socket connection refused (`connected: false`): `true` (`ECONNREFUSED`, `hostConnections: 0`)
 - Stripped credentials (`ANTHROPIC_API_KEY` unset, `HOME=/tmp`, `TMPDIR=/tmp`): `true` (`apiKeyPresent: false`, `home: /tmp`, `tmpdir: /tmp`)
 - `roMounts` `MS_RDONLY` (`EROFS` on write & unlink): `true` (`writeErr: EROFS`, `unlinkErr: EROFS`, content `immutable-ro-dep` readable)
-- `TMPDIR=/tmp` / `roMounts` observations under `--unshare-net` (zero-dependency `node --test` fixture; `tsc` / `vitest` cache against real `node_modules` deferred to `goal-gen/plans/shells/target-bound-verified-execution-04-target-bound-engine-repair-loop.md` (PR #151 / `GOAL-70` / `TBX-04`) and `goal-gen/plans/shells/target-bound-verified-execution-07-live-acceptance.md` (PR #151 / `GOAL-73` / `TBX-07`)): no problems with the zero-dependency fixture; `node --test` passed in about 40 ms. Nothing here covers `tsc` or `vitest` caches.
+- `TMPDIR=/tmp` / `roMounts` observations under `--unshare-net` (zero-dependency `node --test` fixture; `tsc` / `vitest` cache against real `node_modules` deferred to `goal-gen/plans/complete/target-bound-verified-execution-04-target-bound-engine-repair-loop.md` (PR #151 / `GOAL-70` / `TBX-04`) and `goal-gen/plans/shells/target-bound-verified-execution-07-live-acceptance.md` (PR #151 / `GOAL-73` / `TBX-07`)): no problems with the zero-dependency fixture; `node --test` passed in about 40 ms. Nothing here covers `tsc` or `vitest` caches.
 
 ## 6. Decisions for Shell 04 (`GOAL-70`)
 
@@ -85,7 +85,7 @@ The defaults below come from a one-file toy fixture. Treat them as starting valu
 - Default `actionTimeoutMs`: `120000` (probe default; observed at most 19 s)
 - Default `runWallClockMs`: `600000` (covers three attempts at `actionTimeoutMs` plus offline verification)
 - Worker prompts must tell the agent to run each prescribed command alone, with nothing chained (#161). `Bash(<cmd> *)` allow rules do not match compound commands, so a chained call is denied and fails a zero-denial check.
-- Any required `extraRoBinds` / cache / `TMPDIR` follow-up for `goal-gen/plans/shells/target-bound-verified-execution-04-target-bound-engine-repair-loop.md` (PR #151 / `GOAL-70` / `TBX-04`) and `goal-gen/plans/shells/target-bound-verified-execution-07-live-acceptance.md` (PR #151 / `GOAL-73` / `TBX-07`) (`tsc` and `vitest` against real `node_modules` under `--unshare-net`): none found here. `tsc` and `vitest` against real `node_modules` under `--unshare-net` were then checked in a cloud container: see §7.
+- Any required `extraRoBinds` / cache / `TMPDIR` follow-up for `goal-gen/plans/complete/target-bound-verified-execution-04-target-bound-engine-repair-loop.md` (PR #151 / `GOAL-70` / `TBX-04`) and `goal-gen/plans/shells/target-bound-verified-execution-07-live-acceptance.md` (PR #151 / `GOAL-73` / `TBX-07`) (`tsc` and `vitest` against real `node_modules` under `--unshare-net`): none found here. `tsc` and `vitest` against real `node_modules` under `--unshare-net` were then checked in a cloud container: see §7.
 
 ## 7. Shell 04 follow-up: `tsc` and `vitest` under `--unshare-net` (zero spend)
 

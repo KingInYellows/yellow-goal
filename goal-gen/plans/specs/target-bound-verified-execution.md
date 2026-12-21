@@ -1,6 +1,6 @@
 # Spec: Target-Bound Verified Single-Milestone Execution (VS Layer 5 / Protocol v3)
 
-Status: approved by the operator 2026-11-28 (`GOAL-65` milestone plan); implementation decomposed into shells 00–07 (`GOAL-66`–`GOAL-73`) + Slice 0 `GOAL-15`.
+Status: approved by the operator 2026-11-28 (`GOAL-65` milestone plan); shells 00–06 and Slice 0 `GOAL-15` shipped (engine `v0.5.0`, consumer yellow-plugins #2026) and are archived in `plans/complete/`; only shell 07 (`GOAL-73`, the human live acceptance) is open.
 Date: 2026-11-28. Owner: Yellow Goal (engine) with Yellow Plugins (consumer).
 Decision: [ADR-0022](../../docs/decisions/0022-target-bound-verified-execution.md) (extending [ADR-0020](../../docs/decisions/0020-approval-gated-real-execution.md), [ADR-0021](../../docs/decisions/0021-fresh-approval-challenge-and-no-state-dir.md), and [ADR-0009](../../docs/decisions/0009-worktree-isolation.md) sandbox timing).
 Source brainstorm: [`docs/brainstorms/2026-11-28-target-bound-verified-execution-brainstorm.md`](../../docs/brainstorms/2026-11-28-target-bound-verified-execution-brainstorm.md) (decisions D1–D11).

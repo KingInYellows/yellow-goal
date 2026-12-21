@@ -7,6 +7,9 @@ linear: GOAL-66
 
 # Plan: Docs, ADR-0022, and real-run executor split (`GOAL-15`)
 
+> **Status: SHIPPED** in #151 (`9a92902`, docs, ADR-0022 and spec, GOAL-66) and #152 (`3765116`, the executor
+> split, GOAL-15), 2026-12-03.
+
 ## Context
 Establishes the foundational planning artifacts for Target-Bound Verified Single-Milestone Execution (`VS Layer 5` / `Provider Protocol v3`): `ADR-0022`, `TBX-R1..R36` spec, brainstorm record, PRD/VS-spec phasing updates, and shells `00`–`07`. The companion Slice 0 code cleanup (`GOAL-15`, extracting real-run execution out of dual-mode `ClaudeCodeExecutor`) lands before Shell 04 wires the target-bound engine, while the Layer-4a live acceptance (`AGX-R35`, `plans/shells/approval-gated-real-execution-06-live-acceptance.md`) proceeds in parallel as a human gate.
 

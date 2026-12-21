@@ -2,7 +2,7 @@
 
 > A research-and-build knowledge base for **GOAP** (Goal-Oriented Action Planning) applied to software-development agents, the **ruv.io / RuFlo "GOAL" generator**, and a blueprint for building a **self-hosted** version wired to your own coding-agent subscriptions (Claude Code, Codex, Antigravity/Gemini).
 
-**Last updated:** 2026-12-02
+**Last updated:** 2026-12-21
 **Produced by:** a multi-agent research fan-out (4 parallel research streams) + primary-source verification. Citations are inline throughout each doc.
 
 ---
@@ -14,6 +14,8 @@ deterministic A\* planner, the M1 single-executor core (extract → plan → con
 verify → replan with persistence and control gates), and the **read-only Universal Repository
 Goal Packet Compiler** (`npm run cli` inside `goal-gen/`: repository + plain-English goal →
 inspection → evidence → assessment → one milestone → verified `repository-goal-packet@1` ZIP).
+It also has human-approved real runs, including target-bound runs that publish a verified local
+candidate branch in your repository (goal-gen 0.5.0).
 Start at [`goal-gen/README.md`](goal-gen/README.md); the documents below are the original
 research knowledge base.
 

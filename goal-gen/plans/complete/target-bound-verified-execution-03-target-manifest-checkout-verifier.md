@@ -7,6 +7,8 @@ linear: GOAL-69
 
 # Plan: Target-bound manifest, isolated checkout, offline verifier & branch publisher
 
+> **Status: SHIPPED** in #155 (`42e9a65`, 2026-12-03).
+
 ## Context
 Builds the repository-handling, manifest/approval extensions, filtered candidate patch extraction, clean-checkout offline VS-04 verification (`bwrap --unshare-net`), `acceptance reproduce` support, and non-force local candidate branch publication needed by the target-bound engine.
 

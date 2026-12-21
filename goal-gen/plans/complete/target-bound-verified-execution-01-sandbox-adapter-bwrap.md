@@ -7,6 +7,8 @@ linear: GOAL-67
 
 # Plan: SandboxAdapter and bubblewrap (`bwrap`) backend
 
+> **Status: SHIPPED** in #153 (`296c9d5`, 2026-12-03). Review leftovers landed in #158 (`8ab050f`, GOAL-75).
+
 ## Context
 Target-bound milestones allow the worker to run sandboxed `Bash` commands inside an isolated `baseSha` checkout and run `requiredChecks` offline without host credential exposure. This shell implements the pluggable `SandboxAdapter` contract and the primary Linux `bwrap` backend with fail-closed preflight and zero-spend CI confinement fixtures.
 

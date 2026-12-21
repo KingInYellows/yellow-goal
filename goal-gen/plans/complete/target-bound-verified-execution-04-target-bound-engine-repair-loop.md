@@ -7,6 +7,8 @@ linear: GOAL-70
 
 # Plan: Target-bound engine and bounded repair loop
 
+> **Status: SHIPPED** in #164 (`869701e`, 2026-12-04).
+
 ## Context
 Wires together the dedicated real-run executor (`GOAL-15`), `BwrapSandboxAdapter` (validated by the Shell 02 probe `GOAL-68`), and target-bound manifest/checkout/verifier/branch-publisher (`GOAL-69`) into `backend/src/real-run/target-bound-engine.ts` with a bounded `maxAttempts` (`1..3`) repair loop and full fake-worker test coverage.
 
