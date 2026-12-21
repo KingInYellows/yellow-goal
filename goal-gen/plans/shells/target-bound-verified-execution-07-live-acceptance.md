@@ -30,10 +30,11 @@ Final spend-incurring proof of Target-Bound Verified Single-Milestone Execution 
 
 ## Proposed operator inputs (2026-12-12, unexecuted)
 
-Follow the [runbook](../../docs/operator-target-bound-run.md) once the human prerequisites and
-[TBX-06](https://github.com/KingInYellows/yellow-goal/issues/149) are met. No consumer PR was
-identified at this checkpoint. Record its URL, reviewed revision and compatibility result before
-proceeding. The plugin's default branch still pins 0.4.0.
+Follow the [runbook](../../docs/operator-target-bound-run.md) once the human prerequisites are met.
+The consumer (TBX-06) has since shipped in
+[yellow-plugins #2026](https://github.com/KingInYellows/yellow-plugins/pull/2026) (head `df08b2a`,
+merged as `cad7b9b` on 2026-12-13). It pins goal-gen 0.5.0, and `Released Goal Engine
+Compatibility` passed on both commits.
 
 - Verify the [released 0.5.0 tarball](https://github.com/KingInYellows/yellow-goal/releases/download/v0.5.0/goal-gen-0.5.0.tgz)
   against SHA-256 `fff0f99d1b849782ec67239377d7d5156a6dd6c05fdc9c777f6be16bef5e53ee`.
@@ -53,7 +54,7 @@ Keep private evidence under a fresh `runtime/tbx-07/<name>/` outside the target,
 `bundle/`, `reproduce.json` and before/after checkout evidence. Leave the ledger and bundle
 destinations absent until the run. Record only sanitized observations in the later docs PR.
 
-**Pending observation** — consumer result, actual target path, manifest hash, approval ID and
+**Pending observation** — actual target path, manifest hash, approval ID and
 times, event run ID, attempt outcomes, ledger entries and measured spend (unknown stays unknown),
 exit and terminal summary, `COMPLETE`, candidate ref/commit/tree and parent, allowed diff,
 before/after HEAD, index and working-tree comparison, fresh replay verdict and mount digest,

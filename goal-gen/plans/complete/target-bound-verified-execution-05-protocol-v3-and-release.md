@@ -7,6 +7,9 @@ linear: GOAL-71
 
 # Plan: Provider Protocol v3, operator runbook/CI recipe & `v0.5.0` release
 
+> **Status: SHIPPED** in #167 (`3b8e85e`, 2026-12-09), released as goal-gen `0.5.0` from the
+> operator-cut `v0.5.0` tag.
+
 ## Context
 Shipped `yellow-plugins` v2 consumers reject `targetRepositoryHonored: true` (`AGX-R29`). This shell exposes target-bound runs exclusively over `yellow-goal/provider-protocol/v3` (keeping v1 and v2 byte-identical), ships the operator runbook and zero-spend CI rehearsal gate, bumps `goal-gen` to `0.5.0`, and publishes the release tarball for `yellow-plugins`.
 

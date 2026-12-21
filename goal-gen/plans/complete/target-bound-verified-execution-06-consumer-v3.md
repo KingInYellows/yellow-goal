@@ -7,6 +7,9 @@ linear: GOAL-72
 
 # Plan: Consumer v3 (`yellow-plugins`)
 
+> **Status: SHIPPED** in yellow-plugins #2026 (`cad7b9b`, 2026-12-13): pins goal-gen 0.5.0 and adds
+> the Protocol v3 validators and the user-only `/goal:run-target-bound`. Released as yellow-goal plugin 0.5.0.
+
 ## Context
 Paired consumer half in `yellow-plugins` (modeled on `plans/complete/approval-gated-real-execution-05-consumer-v2.md`). Pins the released `goal-gen` `0.5.0` tarball, adds Protocol v3 capability and stream validators accepting `targetRepositoryHonored: true` and `candidateCommit`/`candidateBranch`, and exposes a user-only target-bound command (`disable-model-invocation: true`) tested only against a fake engine.
 

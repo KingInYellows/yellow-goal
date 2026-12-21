@@ -7,6 +7,10 @@ linear: GOAL-68
 
 # Plan: Human gate — `bwrap` + `claude -p` sandbox probe
 
+> **Status: SHIPPED** in #154 (`b215388`, runbook and probe harness). The operator ran the probe on
+> 2026-12-03; #162 (`8622a34`) records the verdicts and measured defaults, which answer the open
+> questions below. See `tests/spikes/sandbox-probe-findings.md`.
+
 ## Context
 Before finalizing the target-bound worker engine (Shell 04), a human operator must empirically verify how `claude -p` behaves inside `BwrapSandboxAdapter` for both `subscription` and `api-key` auth modes, with sandboxed `Bash` enabled and `roMounts` active. Never run spending probe steps from CI or an autonomous session.
 
