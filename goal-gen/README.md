@@ -35,7 +35,7 @@ npm test           # full deterministic suite (no live network, no live model ca
 npm run eval:planner
 npm run typecheck
 ```
-All tests pass; nothing is skipped. The real-cost integration probe (`tests/integration/runner.probe.ts`) is deliberately outside the `npm test` glob.
+The sandbox suites need Linux with a working `bwrap`, and the tests that depend on it are skipped without one. The real-cost integration probe (`tests/integration/runner.probe.ts`) is deliberately outside the `npm test` glob.
 
 ## Layout
 | Path | What |
@@ -44,7 +44,8 @@ All tests pass; nothing is skipped. The real-cost integration probe (`tests/inte
 | `docs/decisions/` | ADRs (MADR) — read before changing a locked decision. |
 | `.claude/specs/` | Per-component contracts (incl. [`packet-compiler.md`](.claude/specs/packet-compiler.md)). |
 | `CLAUDE.md` · `AGENTS.md` | Agent constitution (Claude Code / Codex). |
-| `backend/src/planner/` · `extractors/` · `executors/` · `orchestrator/` · `db/` | M1 execution core (deterministic A\* planner, LLM extractor, `claude -p` executor, orchestrator loop, persistence). |
+| `backend/src/planner/` · `extractors/` · `executors/` · `orchestrator/` · `run/` · `events/` · `db/` | M1 execution core (deterministic A\* planner, LLM extractor, `claude -p` executor, orchestrator loop, request-to-run pipeline, persistence). |
+| `backend/src/real-run/` · `target-bound/` · `sandbox/` | Approval-gated real runs (Protocol v2) and target-bound runs inside `bwrap` (Protocol v3). |
 | `backend/src/contracts/` · `intake/` · `inspection/` · `evidence/` · `research/` · `analysis/` · `packs/` · `packets/` · `cli/` | Packet compiler (read-only; never imports the execution core's mutation code). |
 | `schemas/` · `policies/` · `packs/repository-goal-packet/v1/` | Vendored JSON Schemas (corrections logged in `schemas/README.md`), permission/protected-path policies, and the versioned pack. |
 | `tests/` | Unit, contract, fixture, adversarial, and eval suites; fixture target repos under `tests/fixtures/repositories/`. |

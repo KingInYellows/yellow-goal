@@ -2,7 +2,7 @@
 
 > A research-and-build knowledge base for **GOAP** (Goal-Oriented Action Planning) applied to software-development agents, the **ruv.io / RuFlo "GOAL" generator**, and a blueprint for building a **self-hosted** version wired to your own coding-agent subscriptions (Claude Code, Codex, Antigravity/Gemini).
 
-**Last updated:** 2026-12-21
+**Last updated:** 2026-12-23
 **Produced by:** a multi-agent research fan-out (4 parallel research streams) + primary-source verification. Citations are inline throughout each doc.
 
 ---

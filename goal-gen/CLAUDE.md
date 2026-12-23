@@ -25,11 +25,13 @@ CLAUDE.md · AGENTS.md
 docs/                 # prd.md (source of truth) + decisions/ (ADRs, MADR) + solutions/ (compounded learnings)
 plans/                # active plans + specs/ (requirement specs with stable R-/RR-ids, e.g. request-to-run-pipeline.md)
 backend/src/          # M1 core: planner/ extractors/ executors/ orchestrator/ db/ run/ events/ paths/
-                      # real-run/ (approval-gated real-run engine, ADR-0020/0021)
+                      # real-run/ (approval-gated real-run engines, ADR-0020/0021/0022)
+                      # target-bound/ sandbox/ (manifest, checkout, verifier, bwrap — ADR-0022)
                       # compiler: contracts/ intake/ inspection/ evidence/ research/
                       #           analysis/ packs/ packets/ providers/ cli/
 bin/goal-gen.mjs      # installed-package entry (tsx shim, ADR-0016) — same contract as `npm run cli --`
 scripts/              # install-smoke.sh + operator-{committed-source-paths,real-run-recipe,target-bound-recipe}.sh (CI gates)
+                      # + ci-install-bubblewrap.sh and release-asset helpers
 schemas/ · policies/  # vendored JSON Schemas (+ corrections log) and permission policies
 packs/                # repository-goal-packet/v1 pack assets (templates, prompts, scripts)
 frontend/src/         # (future) components/ pages/ lib/

@@ -11,7 +11,7 @@ Run from `goal-gen/`:
 ```bash
 nvm use
 npm install
-npm test            # full deterministic suite — everything passes, nothing skipped
+npm test            # full deterministic suite; bwrap tests skip without a working bubblewrap
 npm run eval:planner
 npm run typecheck
 ```

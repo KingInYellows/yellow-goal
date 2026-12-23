@@ -1,6 +1,6 @@
 # PRD — GOAL Generator (self-hosted)
 
-**Status:** Draft v0.2 (package 0.4.0; ADR-0020/0021 approval-gated real execution via Protocol v2) · **Owner:** KingInYellow · **Last updated:** 2026-12-02
+**Status:** Draft v0.2 (package 0.5.0; approval-gated scratch runs via Protocol v2 and target-bound runs via Protocol v3) · **Owner:** KingInYellow · **Last updated:** 2026-12-23
 M0 is implemented and M1 is partial (see §12); the next named outcome is **verified single-milestone execution** (Yellow Harness), specified separately from M2/M3.
 **Source of truth.** This PRD governs scope. Component contracts live in [`.claude/specs/`](../.claude/specs/); architecture in [`../../docs/05-self-hosted-build-blueprint.md`](../../docs/05-self-hosted-build-blueprint.md); rationale in [`../../docs/06-fork-vs-build-decision.md`](../../docs/06-fork-vs-build-decision.md).
 
@@ -189,7 +189,7 @@ Phasing (see [ADR-0018](decisions/0018-verified-single-milestone-execution.md) a
    objects only (no source checkout/index/object writes) and runs one engine-owned
    package-manifest/lockfile coherence profile against captured bytes. Not live
    execution. Not verified single-milestone execution completed.
-5. **Captured-base candidate replay (this increment):** persist selected captured
+5. **Captured-base candidate replay (landed in #41):** persist selected captured
    bytes; `acceptance reproduce` dispatches by `COMPLETE` schema; FILE-CONTENT
    overlay onto the captured base via `verify-candidate --from-capture`. Not live
    execution. Not verified single-milestone execution completed.

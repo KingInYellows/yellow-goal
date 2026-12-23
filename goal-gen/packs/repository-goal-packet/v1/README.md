@@ -70,10 +70,10 @@ module doc comment ever disagree, `bundle.ts`'s `BUNDLE_FILES` constant is autho
   value. `provider.json` is required: a missing or empty `providerId` is a `BundleValidationError`,
   never a silent `"unknown"` provenance label.
 
-This convention is not yet exercised against a real `inspectRepository` — only against this
-worker's own fixtures (`tests/fixtures/analysis/`). If worker B's actual output directory shape
-differs, `bundle.ts`'s `BUNDLE_FILES` constant and the two `read*Siblings`/`readAnalysisBundle`
-functions are the only place that needs to change.
+`tests/integration/pipeline.test.ts` exercises this convention end to end: a real
+`inspectRepository`, a recorded analysis, then compile and verify. The layout is defined in one
+place, `bundle.ts`'s `BUNDLE_FILES` constant and its `read*Siblings`/`readAnalysisBundle`
+functions.
 
 ## Provenance
 

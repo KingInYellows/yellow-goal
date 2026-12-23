@@ -5,6 +5,8 @@
 > Nothing here ever uses a permission mode other than `acceptEdits`, and a failed probe is never
 > answered with a wider mode.
 
+> Status: passed on 2026-09-29. Re-run it only to re-check permission behaviour.
+
 Decision: [ADR-0020](decisions/0020-approval-gated-real-execution.md). Spec:
 [`plans/specs/approval-gated-real-execution.md`](../plans/specs/approval-gated-real-execution.md)
 (AGX-R11, AGX-R34). Record results in
