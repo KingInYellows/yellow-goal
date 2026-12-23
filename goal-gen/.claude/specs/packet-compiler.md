@@ -36,7 +36,7 @@ Three independent version identities must not be conflated:
 
 1. `package.json` `version` — engine **artifact** identity (this verb emits it).
 2. `ENGINE_VERSION` in `packets/compiler.ts` — **pack/packet-format** compatibility (`loadPack` consumes it); not the engine identity.
-3. **Protocol** identity — `yellow-goal/provider-protocol/v1`, reported by `capabilities` independently of the artifact and packet-format versions.
+3. **Protocol** identity — `yellow-goal/provider-protocol/v1` (and, opt-in through `capabilities --protocol v2|v3`, `v2` and `v3`), reported by `capabilities` independently of the artifact and packet-format versions.
 
 The packet `MANIFEST.json` `engineVersion` field carries №2 (pack-format compatibility), not the artifact version this verb emits under the same name.
 

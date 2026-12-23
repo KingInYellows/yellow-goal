@@ -1,7 +1,7 @@
 # Spec: Approval-gated real execution (Yellow Harness step 6)
 
-Status: approved by the operator 2026-09-28; implementation in progress (approval foundation,
-AGX-R1–R6). Date: 2026-09-28. Owner: Yellow Goal (engine) with Yellow Plugins (consumer).
+Status: approved by the operator 2026-09-28; implemented and released (`goal-gen` `v0.3.0`/`v0.4.0`);
+only the human live acceptance run (R35) is open. Date: 2026-09-28. Owner: Yellow Goal (engine) with Yellow Plugins (consumer).
 Decision: [ADR-0020](../../docs/decisions/0020-approval-gated-real-execution.md)
 (challenge derivation and `--state-dir` superseded by
 [ADR-0021](../../docs/decisions/0021-fresh-approval-challenge-and-no-state-dir.md)).

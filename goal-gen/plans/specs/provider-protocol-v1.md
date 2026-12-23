@@ -1,6 +1,6 @@
 # Provider Protocol v1 — installed stdio contract
 
-Status: accepted design; implementation follows this independently reviewed specification.
+Status: implemented; Protocol v1 is shipped and frozen.
 Date: 2026-09-04. Owner: Yellow Goal. Consumer: Yellow Plugins.
 Decision: [ADR-0017](../../docs/decisions/0017-provider-protocol-v1-stdio.md).
 

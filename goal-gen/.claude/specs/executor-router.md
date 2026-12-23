@@ -5,17 +5,20 @@
 
 ## Interface
 ```ts
-interface RunContext { runId: string; worktreePath: string; signal: AbortSignal; budgetUsdRemaining: number; }
+interface RunContext { runId: string; worktreePath: string; signal: AbortSignal; budgetUsdRemaining: number;
+                       gitDir?: string; model?: string; }        // model: set on an escalated retry
 interface Executor {
   kind: ExecutorKind;
   run(action: Action, ctx: RunContext): Promise<AgentRun>;
 }
 interface AgentRun {
-  id: string; planId: string; actionId: string; executor: ExecutorKind;
+  id: string; planId: string; stepId: string; actionId: string; executor: ExecutorKind;
   startedAt: string; endedAt?: string;
   status: 'running'|'succeeded'|'failed'|'cancelled';
   stdout?: string; stderr?: string; exitCode?: number; diffRef?: string;
+  diffContent?: string;
   tokens?: number; costUsd?: number;
+  turns?: number; durationMs?: number; failureClass?: AgentRunFailureClass;   // real runs only
 }
 ```
 
@@ -28,6 +31,9 @@ interface AgentRun {
 | `antigravity` | `agy -p "<prompt>" --output-format <fmt>` | `agy` login (Google AI Pro/Ultra). Target `agy`, **not** retired `gemini` CLI |
 | `shell` | `child_process` exec | n/a |
 | `mcp` | MCP tool call | per server |
+
+The approval-gated real run (ADR-0020) uses a second adapter for the same kind, `AgxClaudeCodeExecutor`
+(`agx-claude-code` on the CLI); see [`approval-gated-real-execution.md`](../../plans/specs/approval-gated-real-execution.md).
 
 ## Routing
 - **v1: Claude Code only** — every action runs on the `claude-code` adapter regardless of `action.executor`.

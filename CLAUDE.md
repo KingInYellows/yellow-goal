@@ -19,6 +19,7 @@ What sits at this root and why:
   `CLAUDE_CODE_OAUTH_TOKEN` Actions secret: absent, the workflow is a green
   no-op. It never invokes the product's executor or runner. Not a required
   status check.
+- `.github/workflows/linear-link.yml` — advisory check that warns when a PR names no `GOAL` issue.
 - `.graphite.yml`, `.github/pull_request_template.md` — repo-level PR conventions.
 - `REVIEW.md` — review-only rules (what counts as Important, the Nit cap, what
   not to report). Reviewers should read it from the base branch.
